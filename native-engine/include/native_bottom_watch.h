@@ -16,7 +16,7 @@ static void native_bottom_objectives(struct EogBottomView *v) {
     if(!v->count)native_bottom_string(v->note,sizeof v->note,"No objectives for this mission.");
 }
 void native_bottom_game_tick(void) {
-    if(get_cur_playernum()!=0)return;
+    if(get_cur_playernum()!=(native_mp_bot_view_player?native_mp_bot_view_player():0))return;
     if(!native_bottom_publish || !g_CurrentPlayer || g_CurrentPlayer->watch_animation_state!=WATCH_ANIMATION_0x0)return;
     static struct EogBottomView v;memset(&v,0,sizeof v);
     native_bottom_abort=0;native_watch_brief_scroll=0;native_watch_options_reset();
@@ -147,7 +147,7 @@ static void native_bottom_watch_events(void) {
     }
 }
 static void native_bottom_watch_publish(void) {
-    if(get_cur_playernum()!=0)return;
+    if(get_cur_playernum()!=(native_mp_bot_view_player?native_mp_bot_view_player():0))return;
     if(!native_bottom_publish)return;
     if(get_currentmenu()!=MENU_RUN_STAGE)return;
     native_bottom_watch_events();native_bottom_copy_fonts();

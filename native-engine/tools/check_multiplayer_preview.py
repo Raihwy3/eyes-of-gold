@@ -19,7 +19,7 @@ def main():
     source=(build.TARGET/'src/native_game_video.cpp').read_text()
     assert 'if (getPlayerCount() > 4)' in source
     source=(build.TARGET/'src/input_3ds.c').read_text()
-    assert 'int inputConnectedMask(void){return 1;}' in source
+    assert 'int inputConnectedMask(void){return (eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_player_count)?((1<<eog_netplay_player_count())-1):1;}' in source
     assert 'unsigned state=index==0?(pad.buttons|pressed):0;' in source
     lv_source=build.source_path(Path('src/game/lv.c')).read_text()
     assert 'DL = viSetupCurrentPlayerView(DL);\n                if (get_debug_render_raster() == DEB_BOND_VIEW)\n                {\n                    DL = bondviewRenderDebugBondView(DL);\n                }\n                bgRoomVisibilityRelated();' in lv_source

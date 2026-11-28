@@ -397,6 +397,8 @@ int main(void) {
   /* Use the normal SDK APT/loader return. A raw svcExitProcess bypasses
    * the homebrew return callback and can strand the host title on closing. */
   native_input_suspend();
+  extern void eog_netplay_shutdown(void) __attribute__((weak));
+  if(eog_netplay_shutdown)eog_netplay_shutdown();
   native_game_request_quit();
   sysLogPrintf(2,"Shutdown requested: GPUphase=%u",native_graphics_phase());
   svcSleepThread(16000000);

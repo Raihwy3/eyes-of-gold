@@ -253,13 +253,27 @@ static int bot_find_nearest_firearm_pickup(struct PropRecord *src, float *out_x,
     return found;
 }
 
+extern int eog_netplay_is_active(void) __attribute__((weak));
+extern int eog_netplay_local_port(void) __attribute__((weak));
+extern uint32_t eog_netplay_rng_seed(void) __attribute__((weak));
+extern uint32_t eog_netplay_current_read(void) __attribute__((weak));
+extern uint8_t eog_netplay_active_mask(void) __attribute__((weak));
+extern u64 g_randomSeed __attribute__((weak));
+
 int native_mp_bot_is_active(int player_num, int player_count, int demo_active) {
+    if (eog_netplay_is_active && eog_netplay_is_active()) return 0;
     return native_setting_mp_bots() != 0 && !demo_active && player_count > 1 &&
            player_num >= 1 && player_num < player_count;
 }
 
 int native_mp_bot_single_view(int player_count, int demo_active) {
+    if (eog_netplay_is_active && eog_netplay_is_active()) return !demo_active && !native_demo_active() && player_count > 1;
     return native_setting_mp_bots() == 2 && !demo_active && !native_demo_active() && player_count > 1;
+}
+
+int native_mp_bot_view_player(void) {
+    if (eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_local_port) return eog_netplay_local_port();
+    return 0;
 }
 
 int native_mp_bot_should_respawn(int player_num, int player_count, int demo_active, int scenario, int deaths) {
@@ -270,7 +284,10 @@ int native_mp_bot_should_respawn(int player_num, int player_count, int demo_acti
 
 int native_mp_bot_menu_action(int player_num, int player_count, int demo_active,
                               int game_over_flag, int menu_on, int menu_mode) {
-    if (!native_mp_bot_is_active(player_num, player_count, demo_active)) return NATIVE_MP_BOT_MENU_NONE;
+    int inactive_remote = (eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_active_mask &&
+                           player_num >= 0 && player_num < player_count &&
+                           !(eog_netplay_active_mask() & (1u << player_num)));
+    if (!inactive_remote && !native_mp_bot_is_active(player_num, player_count, demo_active)) return NATIVE_MP_BOT_MENU_NONE;
     if (!menu_on) return NATIVE_MP_BOT_MENU_NONE;
     if (game_over_flag == 1) {
         if (menu_mode == MENU_EXIT_CONFIRM) return NATIVE_MP_BOT_MENU_CONFIRM_QUIT;
@@ -731,7 +748,8 @@ static void mp_watch_add_text(struct EogObjectiveLayout *out, int x, int y, int 
 
 void native_mp_watch_populate(struct EogBottomView *v, struct fontchar *chars, struct font *font) {
     if (!v || !chars || !font || !g_CurrentPlayer) return;
-    struct player *p0 = g_playerPointers[0] ? g_playerPointers[0] : g_CurrentPlayer;
+    int vp = native_mp_bot_view_player();
+    struct player *p0 = (vp >= 0 && vp < 4 && g_playerPointers[vp]) ? g_playerPointers[vp] : (g_playerPointers[0] ? g_playerPointers[0] : g_CurrentPlayer);
     if (!p0) return;
 
     s32 sc = get_scenario();
@@ -741,9 +759,11 @@ void native_mp_watch_populate(struct EogBottomView *v, struct fontchar *chars, s
     int box_left = ((0xaa - tw) / 2) + 0x4b;
     if (box_left < 48) box_left = 48;
     mp_watch_add_text(&v->objectives, box_left, 30, 220, 18, 0xa0ffa0f0u, title);
-    mp_watch_add_text(&v->objectives, 65, 42, 200, 18, 0xa0ffa0f0u, "P1 STATUS & STANDINGS\n");
-
     char buf[128];
+    int netplay = (eog_netplay_is_active && eog_netplay_is_active());
+    snprintf(buf, sizeof buf, "P%d STATUS & STANDINGS\n", vp + 1);
+    mp_watch_add_text(&v->objectives, 65, 42, 200, 18, 0xa0ffa0f0u, buf);
+
     mp_watch_add_text(&v->objectives, 60, 58, 90, 18, 0x00ff00b0u, "a: Vitals\n");
     if (p0->bonddead) {
         snprintf(buf, sizeof buf, "KIA\n");
@@ -770,13 +790,13 @@ void native_mp_watch_populate(struct EogBottomView *v, struct fontchar *chars, s
     if (count > BOT_MAX_PLAYERS) count = BOT_MAX_PLAYERS;
     for (int p = 0; p < count; p++) {
         int y = 92 + p * 16;
-        if (p == 0) {
-            snprintf(buf, sizeof buf, "1: Player 1 (You)\n");
+        if (p == vp) {
+            snprintf(buf, sizeof buf, "%d: Player %d (You)\n", p + 1, p + 1);
         } else {
             snprintf(buf, sizeof buf, "%d: Player %d (%s)\n",
-                     p + 1, p + 1, native_mp_bot_enabled() ? "Bot" : "Idle");
+                     p + 1, p + 1, netplay ? "Net" : (native_mp_bot_enabled() ? "Bot" : "Idle"));
         }
-        mp_watch_add_text(&v->objectives, 60, y, 115, 18, p == 0 ? 0xa0ffa0f0u : 0x00ff00b0u, buf);
+        mp_watch_add_text(&v->objectives, 60, y, 115, 18, p == vp ? 0xa0ffa0f0u : 0x00ff00b0u, buf);
 
         s32 pts = get_points_for_mp_player(p);
         const char *tag = "";
@@ -792,7 +812,9 @@ void native_mp_watch_populate(struct EogBottomView *v, struct fontchar *chars, s
         mp_watch_add_text(&v->objectives, 175, y, 105, 18, dead ? 0xff4040ffu : 0xa0ffa0f0u, buf);
     }
 
-    if (native_mp_bot_single_view(count, native_demo_active())) {
+    if (netplay) {
+        snprintf(buf, sizeof buf, "View: Wireless P%d\n", vp + 1);
+    } else if (native_mp_bot_single_view(count, native_demo_active())) {
         snprintf(buf, sizeof buf, "View: Fullscreen P1\n");
     } else {
         snprintf(buf, sizeof buf, "View: %dP Splitscreen\n", count);

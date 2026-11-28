@@ -28,6 +28,7 @@ void native_mp_bot_toggle(void);
 /* Gameplay bot predicates and AI driver (implemented in native_mp_bot.c). */
 int native_mp_bot_is_active(int player_num, int player_count, int demo_active);
 int native_mp_bot_single_view(int player_count, int demo_active) __attribute__((weak));
+int native_mp_bot_view_player(void) __attribute__((weak));
 int native_mp_bot_should_respawn(int player_num, int player_count, int demo_active, int scenario, int deaths);
 int native_mp_bot_menu_action(int player_num, int player_count, int demo_active, int game_over_flag, int menu_on, int menu_mode);
 void native_mp_bot_reset(void);

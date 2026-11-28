@@ -106,6 +106,10 @@ def main():
     build_probe.run([build.CC.with_name('arm-none-eabi-g++'),*arch,'-std=c++20','-O2','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fno-rtti','-fno-exceptions','-ffunction-sections','-fdata-sections','-D__3DS__',
         '-I'+str(build.TARGET/'include'),'-I'+str(build.BUILD/'include'),'-c',build.TARGET/'src/native_derived.cpp','-o',derived])
     objects.append(derived)
+    netplay=out/'netplay_uds_3ds.cpp.o'
+    build_probe.run([build.CC.with_name('arm-none-eabi-g++'),*arch,'-std=c++20','-O2','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fno-rtti','-fno-exceptions','-ffunction-sections','-fdata-sections','-D__3DS__',
+        '-I'+str(build.TARGET/'include'),'-I/opt/devkitpro/libctru/include','-c',build.TARGET/'src/netplay_uds_3ds.cpp','-o',netplay])
+    objects.append(netplay)
     bottom=out/'bottom_3ds.o'
     build_probe.run([build.CC,*arch,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-D__3DS__',
         '-I'+str(build.TARGET/'include'),'-I'+str(build.BUILD/'include'),'-I/opt/devkitpro/libctru/include','-c',build.TARGET/'src/bottom_3ds.c','-o',bottom])

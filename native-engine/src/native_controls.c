@@ -12,6 +12,10 @@
 #include "native_demo.h"
 #include "system.h"
 #include <math.h>
+extern int eog_netplay_is_active(void) __attribute__((weak));
+extern int eog_netplay_player_count(void) __attribute__((weak));
+extern int eog_netplay_local_port(void) __attribute__((weak));
+extern void eog_netplay_get_motion(int,int *,int *,int *,int *,unsigned *) __attribute__((weak));
 static unsigned native_demo_seed_drift;
 void native_demo_replay_begin(void) {
     native_demo_seed_drift=0;
@@ -36,7 +40,8 @@ int native_controls_restore(int original) {
     if(native_demo_active())return original;
     int selected=native_setting_style();return selected>=0?selected:original;
 }
-static struct player *native_controlled_player(void){return g_playerPointers[0];}
+static int native_local_player_index(void){return (eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_local_port)?eog_netplay_local_port():0;}
+static struct player *native_controlled_player(void){int p=native_local_player_index();return (p>=0 && p<4 && g_playerPointers[p])?g_playerPointers[p]:g_playerPointers[0];}
 int native_game_input_gameplay(void) {
     if(native_demo_active())return 0;
     struct player *controlled=native_controlled_player();
@@ -51,37 +56,43 @@ unsigned native_game_render_state(void) {
     int zoom=controlled->insightaimmode || (controlled->fovy>0 && controlled->fovy<59.f);
     return 1u|(crouch?2u:0u)|(zoom?4u:0u)|(g_PlayerIsInTank==1?8u:0u);
 }
-static int crouch_target=CROUCH_STAND;
-static int legacy_touch_crouch,classic_aim_previous;
+static int crouch_target[4]={CROUCH_STAND,CROUCH_STAND,CROUCH_STAND,CROUCH_STAND};
+static int legacy_touch_crouch[4],classic_aim_previous[4];
 static int gyro_aim_active,touch_aim_active;
 static int touch_aim_dx,touch_aim_dy;
 static float gyro_aim_x,gyro_aim_y;
 static int safe_axis(int v){return v< -5?v+5:v>5?v-5:0;}
 void native_controls_apply(struct MoveData *m) {
     if(native_demo_active())return;
-    /* Only player 1 owns the physical/touch controls; never drain for P2. */
-    if(get_cur_playernum()!=0)return;
+    int netplay=eog_netplay_is_active && eog_netplay_is_active();
+    int pnum=get_cur_playernum();
+    if(netplay){if(pnum<0 || pnum>=eog_netplay_player_count())return;}
+    else if(pnum!=0)return;
     if(!native_game_input_gameplay() || !g_CurrentPlayer->insightaimmode ||
        lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu()){
         gyro_aim_active=touch_aim_active=0;touch_aim_dx=touch_aim_dy=0;
     }
 
-    if(native_bottom_game_tick && get_currentmenu()==11)native_bottom_game_tick();
-    if(!native_input_take_motion)return;
-    int x,y;unsigned actions;native_input_take_motion(&x,&y,&actions);
-    int touch_x=0,touch_y=0,modern=native_setting_style()>=8;
-    if(native_input_take_touch_look)native_input_take_touch_look(&touch_x,&touch_y);
-    if(!modern && !actions && !touch_x && !touch_y && !legacy_touch_crouch && !(native_setting_aim_lock() && g_CurrentPlayer->insightaimmode))return;
-    if(!native_game_input_gameplay() || g_CurrentPlayer->bonddead ||
+    if((!netplay || pnum==eog_netplay_local_port()) && native_bottom_game_tick && get_currentmenu()==11)native_bottom_game_tick();
+    int x=0,y=0,touch_x=0,touch_y=0;unsigned actions=0;
+    if(netplay && eog_netplay_get_motion)eog_netplay_get_motion(pnum,&x,&y,&touch_x,&touch_y,&actions);
+    else{
+        if(!native_input_take_motion)return;
+        native_input_take_motion(&x,&y,&actions);
+        if(native_input_take_touch_look)native_input_take_touch_look(&touch_x,&touch_y);
+    }
+    int modern=native_setting_style()>=8;
+    if(!modern && !actions && !touch_x && !touch_y && !legacy_touch_crouch[pnum&3] && !(native_setting_aim_lock() && g_CurrentPlayer->insightaimmode))return;
+    if((netplay?(!g_CurrentPlayer || g_CurrentPlayer->bonddead || g_CurrentPlayer->mpmenuon):(!native_game_input_gameplay() || g_CurrentPlayer->bonddead)) ||
        lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu()) {
-        crouch_target=g_CurrentPlayer?g_CurrentPlayer->crouchpos:CROUCH_STAND;return;
+        crouch_target[pnum&3]=g_CurrentPlayer?g_CurrentPlayer->crouchpos:CROUCH_STAND;return;
     }
     int classic_aim=modern && native_setting_aim_movement() &&
                     g_CurrentPlayer->insightaimmode && g_PlayerIsInTank!=1;
     // Keep the stance selected with the stick when aim is released. Avoid
     // the native toggle's cached target pulling Bond back to his old height.
-    if(classic_aim || classic_aim_previous)crouch_target=g_CurrentPlayer->crouchpos;
-    classic_aim_previous=classic_aim;
+    if(classic_aim || classic_aim_previous[pnum&3])crouch_target[pnum&3]=g_CurrentPlayer->crouchpos;
+    classic_aim_previous[pnum&3]=classic_aim;
     /* Keep a press captured between game ticks, and consume it once.
      * The original btap consumer handles doors/panels and tank entry/exit. */
     if(modern || (actions&EOG_INTERACT))m->btap=(actions&EOG_INTERACT)!=0;
@@ -133,14 +144,14 @@ void native_controls_apply(struct MoveData *m) {
     }
     /* Do not let a camera stick also trigger the original aim+crouch shortcut. */
     if(actions&EOG_CROUCH) {
-        if(!modern)crouch_target=g_CurrentPlayer->crouchpos;
-        crouch_target=crouch_target==CROUCH_STAND?CROUCH_SQUAT:CROUCH_STAND;
-        legacy_touch_crouch=!modern;
+        if(!modern)crouch_target[pnum&3]=g_CurrentPlayer->crouchpos;
+        crouch_target[pnum&3]=crouch_target[pnum&3]==CROUCH_STAND?CROUCH_SQUAT:CROUCH_STAND;
+        legacy_touch_crouch[pnum&3]=!modern;
     }
-    if(modern || legacy_touch_crouch) {
-        m->crouchDown=g_CurrentPlayer->crouchpos>crouch_target;
-        m->crouchUp=g_CurrentPlayer->crouchpos<crouch_target;
-        if(!m->crouchDown && !m->crouchUp)legacy_touch_crouch=0;
+    if(modern || legacy_touch_crouch[pnum&3]) {
+        m->crouchDown=g_CurrentPlayer->crouchpos>crouch_target[pnum&3];
+        m->crouchUp=g_CurrentPlayer->crouchpos<crouch_target[pnum&3];
+        if(!m->crouchDown && !m->crouchUp)legacy_touch_crouch[pnum&3]=0;
     }
     if(classic_aim){
         m->analogWalk=m->analogStrafe=0;
@@ -170,13 +181,15 @@ void native_controls_apply(struct MoveData *m) {
  * original aiming path eases that state toward a target on subsequent ticks. */
 float native_controls_look_rate(float rate) {
     if(!__builtin_isfinite(rate))return 0.f;
-    if(get_cur_playernum()!=0 || !native_game_input_gameplay() || lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu())return rate;
+    int netplay=(eog_netplay_is_active && eog_netplay_is_active());
+    if((netplay?(!g_CurrentPlayer || g_CurrentPlayer->bonddead || g_CurrentPlayer->mpmenuon):(get_cur_playernum()!=0 || !native_game_input_gameplay())) || lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu())return rate;
     if(rate>1.f)rate=1.f;else if(rate< -1.f)rate=-1.f;
     return rate*(native_setting_sensitivity()*.01f);
 }
 float native_controls_pitch_rate(float rate) {
     float scaled=native_controls_look_rate(rate);
-    if(get_cur_playernum()!=0 || !native_game_input_gameplay() || lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu())return scaled;
+    int netplay=(eog_netplay_is_active && eog_netplay_is_active());
+    if((netplay?(!g_CurrentPlayer || g_CurrentPlayer->bonddead || g_CurrentPlayer->mpmenuon):(get_cur_playernum()!=0 || !native_game_input_gameplay())) || lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu())return scaled;
     return scaled*(float)native_setting_vertical_sensitivity()/native_setting_sensitivity();
 }
 void native_controls_adjust_look(float *yaw,float *pitch) {
@@ -186,7 +199,8 @@ void native_controls_adjust_look(float *yaw,float *pitch) {
 /* Original gunfire calls this AFTER its stick/weapon damping. Inputs are
  * normalized stock reticle positions; add motion without changing that filter. */
 int native_controls_aim_turn(float *x,float *y){
- if(get_cur_playernum()!=0)return 0;
+ if(eog_netplay_is_active && eog_netplay_is_active())return 0;
+ if(get_cur_playernum()!=native_local_player_index())return 0;
  if( (!native_setting_gyro() && !native_setting_aim_lock() && !touch_aim_active) ||
     !native_game_input_gameplay() || !g_CurrentPlayer->insightaimmode ||
     lvlGetControlsLockedFlag() || !disablePlayerActionsWhenPausedOrInMpMenu() ||
@@ -241,7 +255,8 @@ int native_controls_aim_turn(float *x,float *y){
 /* Applied once after the original camera integrators, before their final clamp.
  * This bypasses stick acceleration and stick sensitivity intentionally. */
 void native_controls_apply_gyro(void){
- if(get_cur_playernum()!=0)return;
+ if(eog_netplay_is_active && eog_netplay_is_active())return;
+ if(get_cur_playernum()!=native_local_player_index())return;
  float yaw=0,pitch=0,flick=0;
  if(native_input_take_gyro)native_input_take_gyro(&yaw,&pitch);
  if(native_input_take_flick)native_input_take_flick(&flick);

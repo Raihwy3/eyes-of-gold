@@ -8,6 +8,10 @@
 #include "native_settings.h"
 #include "native_bottom.h"
 #include "native_menu_focus.h"
+extern int eog_netplay_is_active(void) __attribute__((weak));
+extern int eog_netplay_player_count(void) __attribute__((weak));
+extern void eog_netplay_sync_frame(uint16_t,int8_t,int8_t,int8_t,int8_t,int8_t,int8_t,uint8_t) __attribute__((weak));
+extern uint16_t eog_netplay_get_pad(int,int8_t *,int8_t *) __attribute__((weak));
 _Static_assert((unsigned)KEY_A==(unsigned)EOG_A && (unsigned)KEY_Y==(unsigned)EOG_Y && (unsigned)KEY_ZR==(unsigned)EOG_ZR,"HID key contract");
 extern int native_game_input_gameplay(void) __attribute__((weak));
 static LightLock input_lock;
@@ -103,8 +107,22 @@ void inputUpdate(void) {
     if((held&(KEY_SELECT|KEY_START))==(KEY_SELECT|KEY_START))exit_requested=1;
     LightLock_Unlock(&input_lock);
 }
-int inputConnectedMask(void){return 1;}
+void eog_netplay_game_tick(void) {
+    if(!(eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_sync_frame))return;
+    inputUpdate();
+    LightLock_Lock(&input_lock);
+    int8_t tdx=(int8_t)(touch_look_x>127?127:touch_look_x<-127?-127:touch_look_x);
+    int8_t tdy=(int8_t)(touch_look_y>127?127:touch_look_y<-127?-127:touch_look_y);
+    uint16_t btns=(uint16_t)(pad.buttons|pressed);
+    int8_t sx=pad.x,sy=pad.y,mx=pad.move_x,my=pad.move_y;
+    uint8_t act=(uint8_t)pad.actions;
+    pressed=0;touch_look_x=touch_look_y=0;
+    LightLock_Unlock(&input_lock);
+    eog_netplay_sync_frame(btns,sx,sy,mx,my,tdx,tdy,act);
+}
+int inputConnectedMask(void){return (eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_player_count)?((1<<eog_netplay_player_count())-1):1;}
 unsigned inputComputePad(int index,signed char *x,signed char *y) {
+    if(eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_get_pad)return eog_netplay_get_pad(index,x,y);
     LightLock_Lock(&input_lock);
     unsigned state=index==0?(pad.buttons|pressed):0;
     if(index==0)pressed=0;

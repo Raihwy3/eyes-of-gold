@@ -176,7 +176,7 @@ def source_path(rel):
         mp_a=text.index('Gfx *maybe_mp_interface(Gfx *gdl)')
         mp_anchor='    if (g_CurrentPlayer->cameramode == 1)'
         mp_b=text.index(mp_anchor,mp_a)
-        text=text[:mp_b]+'''    if (native_mp_bot_single_view && native_mp_bot_single_view(getPlayerCount(), native_demo_active()) && get_cur_playernum() != 0)
+        text=text[:mp_b]+'''    if (native_mp_bot_single_view && native_mp_bot_single_view(getPlayerCount(), native_demo_active()) && get_cur_playernum() != (native_mp_bot_view_player ? native_mp_bot_view_player() : 0))
     {
         if (g_CurrentPlayer->cameramode != 1)
         {
@@ -192,19 +192,23 @@ def source_path(rel):
             {
                 if (g_CurrentPlayer->deathanimfinished == 0)
                 {
+                    int doblood = 0;
                     if (g_CurrentPlayer->bonddead == 1)
                     {
+                        doblood = 1;
                         g_CurrentPlayer->bonddead = 2;
                         die_blood_image_routine(0);
                         set_missionstate(6);
                     }
-                    else if (g_CurrentPlayer->redbloodfinished)
+                    if (g_CurrentPlayer->redbloodfinished)
                     {
                         currentPlayerSetFadeColour(150, 0, 0, 0.7058824f);
                     }
                     else
                     {
-                        if (die_blood_image_routine((g_ClockTimer > 0) ? 1 : 2))
+                        if (!doblood) doblood = (g_ClockTimer > 0) ? 1 : 2;
+                        else doblood = 1;
+                        if (die_blood_image_routine(doblood))
                         {
                             g_CurrentPlayer->redbloodfinished = TRUE;
                         }
@@ -654,7 +658,7 @@ def source_path(rel):
         (dest.parent/'image_bank.patch').write_text(''.join(difflib.unified_diff(source.read_text().splitlines(True),text.splitlines(True),fromfile='upstream/src/game/image_bank.c',tofile='native/src/game/image_bank.c')))
         return dest
     if str(rel)=='src/game/front.c':
-        text='#include "system.h"\n#include "native_settings.h"\n#include <stdio.h>\nstatic int native_front_update(void);\nstatic int native_front_is_open(void);\nstatic int native_front_options_blocked(void);\nstatic Gfx *native_front_draw(Gfx *);\nstatic int native_mode_y(int);\nstatic int native_mode_row(void);\nstatic int native_mode_extra(void);\nstatic void native_mode_activate(void);\nstatic Gfx *native_mode_draw_entries(Gfx *);\n'+source.read_text()
+        text='#include "system.h"\n#include "native_settings.h"\n#include <stdio.h>\nextern int eog_netplay_lobby_state(void) __attribute__((weak));\nextern void eog_netplay_host_start_match(int,int,int,int,int) __attribute__((weak));\nstatic int native_front_update(void);\nstatic int native_front_is_open(void);\nstatic int native_front_options_blocked(void);\nstatic Gfx *native_front_draw(Gfx *);\nstatic int native_mode_y(int);\nstatic int native_mode_row(void);\nstatic int native_mode_extra(void);\nstatic void native_mode_activate(void);\nstatic Gfx *native_mode_draw_entries(Gfx *);\n'+source.read_text()
         from subsistence import frontend
         text=frontend(text)
         # Remaining title render counters also need elapsed VI time.
@@ -727,15 +731,23 @@ static f32 native_frontend_aspect(f32 authored) {
 '''+text
         import multiplayer_preview
         text=multiplayer_preview.front(text)
+        mp_start_old='        briefingpage = -1;\n        frontChangeMenu(MENU_RUN_STAGE, 1);'
+        assert text.count(mp_start_old)==1
+        text=text.replace(mp_start_old,'        if (eog_netplay_lobby_state && eog_netplay_lobby_state() >= 2) return;\n        if (eog_netplay_host_start_match) eog_netplay_host_start_match(selected_num_players, MP_stage_selected, scenario, game_length, getMPWeaponSet());\n'+mp_start_old)
         text+='\n#include "native_front_menu.h"\n#include "native_bottom_front.h"\n'
         dest=BUILD/'overlay/front.c';dest.write_text(text)
         return dest
     if str(rel)=='src/game/mpmenu.c':
-        text='#include "native_mp_bot.h"\n#include "native_demo.h"\n'+source.read_text()
+        text='#include "native_mp_bot.h"\n#include "native_demo.h"\nextern int eog_netplay_is_active(void) __attribute__((weak));\n'+source.read_text()
         old='            if (g_CurrentPlayer->mpmenuon != FALSE)\n            {'
         if text.count(old)!=1:raise ValueError('Original MP menu tick boundary changed')
         text=text.replace(old,old+'''
                 int bot_action = native_mp_bot_menu_action(player_num, player_count, native_demo_active(), g_gameOverFlag, g_CurrentPlayer->mpmenuon, g_CurrentPlayer->mpmenumode);
+                if (eog_netplay_is_active && eog_netplay_is_active() && g_CurrentPlayer->mpmenumode == MENU_FINISHED) {
+                    for (i = 0; i < player_count; i++) g_playerPointers[i]->mpmenumode = MENU_FINISHED;
+                    bossSetLoadedStage(LEVELID_TITLE);
+                    return;
+                }
                 if (bot_action == NATIVE_MP_BOT_MENU_FINISH_GAME) {
                     menu_count = 0;
                     g_CurrentPlayer->mpmenumode = MENU_FINISHED;
@@ -897,7 +909,7 @@ static f32 native_frontend_aspect(f32 authored) {
         bot_anchor='            viSetAspect(g_CurrentPlayer->aspect);\n'
         assert text.count(bot_anchor)==1
         text=text.replace(bot_anchor,bot_anchor+'''
-            if (native_mp_bot_single_view && native_mp_bot_single_view(pcount, 0) && get_cur_playernum() != 0)
+            if (native_mp_bot_single_view && native_mp_bot_single_view(pcount, 0) && get_cur_playernum() != (native_mp_bot_view_player ? native_mp_bot_view_player() : 0))
             {
                 Gfx *bot_dl = DL;
                 DL = viSetupCurrentPlayerView(DL);
@@ -1143,14 +1155,93 @@ static f32 native_frontend_aspect(f32 authored) {
         load='        lvlStageLoad(g_StageNum);'
         assert text.count(load)==1
         text=text.replace(load,'        uint64_t native_load_start=native_work_profile_begin();\n'+load+'\n        native_work_profile_end(NATIVE_WORK_STAGE_LOAD,native_load_start);')
-        text='extern void native_game_scene_built(unsigned long long) __attribute__((weak));\n'+text
-        text='#include "native_guard_activity.h"\n#include "native_assets.h"\n'+text
-        text=text.replace('        lvlStageLoad(g_StageNum);','        native_guard_activity_reset();\n        lvlStageLoad(g_StageNum);')
+        text='extern void native_game_scene_built(unsigned long long) __attribute__((weak));\nextern int eog_netplay_is_active(void) __attribute__((weak));\nextern uint32_t eog_netplay_rng_seed(void) __attribute__((weak));\nextern int eog_netplay_player_count(void) __attribute__((weak));\nextern int eog_netplay_local_port(void) __attribute__((weak));\nextern void eog_netplay_game_tick(void) __attribute__((weak));\nextern void eog_netplay_stage_begin(void) __attribute__((weak));\nextern void joyNetplayRefresh(u8);\nextern struct StandTile *stanFindFloorTileBelowY(float x, float maxY, float z, float radius);\nextern void currentPlayerUnEquipWeaponWrapper(int hand, int weapid);\n'+text
+        text='#include "native_guard_activity.h"\n#include "native_assets.h"\n#include "netplay_uds_3ds.h"\n'+text
+        text=text.replace('        lvlStageLoad(g_StageNum);','        native_guard_activity_reset();\n        if(g_StageNum!=LEVELID_TITLE && eog_netplay_is_active && eog_netplay_is_active()){if(eog_netplay_stage_begin)eog_netplay_stage_begin();if(eog_netplay_rng_seed){u32 ns=eog_netplay_rng_seed();randomSetSeed(ns);for(int ni=0;ni<4;ni++)if(g_playerPointers[ni])g_playerPointers[ni]->field_29E0=(s32)((ns+(u32)ni)&0xFFu);}}\n        lvlStageLoad(g_StageNum);')
+        text=text.replace('                            joyConsumeSamplesWrapper();','                            if(g_StageNum!=LEVELID_TITLE && eog_netplay_is_active && eog_netplay_is_active() && eog_netplay_game_tick){eog_netplay_game_tick();joyNetplayRefresh((u8)((1<<eog_netplay_player_count())-1));}\n                            joyConsumeSamplesWrapper();')
         old='                            gdl = lvlRender(gdl);'
         assert text.count(old)==1
-        text=text.replace(old,'                            uint64_t native_scene_profile=native_work_profile_begin();\n                            unsigned long long native_scene_start=native_game_scene_built?sysGetMicroseconds():0;\n'+old+'\n                            native_work_profile_end(NATIVE_WORK_SCENE,native_scene_profile);\n                            if(native_game_scene_built)native_game_scene_built(sysGetMicroseconds()-native_scene_start);')
+        sync_code='''                            if(g_StageNum!=LEVELID_TITLE && eog_netplay_is_active && eog_netplay_is_active()){
+                                int np=eog_netplay_player_count?eog_netplay_player_count():1;
+                                int lp=eog_netplay_local_port?eog_netplay_local_port():0;
+                                if(np>4)np=4;
+                                if(lp==0 && eog_netplay_send_state){
+                                    struct EogPlayerStateSync st[4];
+                                    for(int pi=0;pi<np;pi++){
+                                        struct player *pl=g_playerPointers[pi];
+                                        st[pi].x=(pl && pl->prop)?pl->prop->pos.x:0.f;
+                                        st[pi].y=(pl && pl->prop)?pl->prop->pos.y:0.f;
+                                        st[pi].z=(pl && pl->prop)?pl->prop->pos.z:0.f;
+                                        st[pi].yaw_deg=pl?pl->vv_theta:0.f;
+                                        st[pi].health_pct=pl?(int)(pl->bondhealth*100.f+0.5f):100;
+                                        st[pi].dead=pl?(pl->bonddead!=0):0;
+                                        st[pi].weapon_right=pl?(int)pl->hands[0].weaponnum:0;
+                                        for(int k=0;k<4;k++)st[pi].kills[k]=(int)g_playerPlayerData[pi].kill_counts[k];
+                                    }
+                                    eog_netplay_send_state(np,st);
+                                }else if(lp!=0 && eog_netplay_take_state){
+                                    struct EogPlayerStateSync st[4];
+                                    int gn=eog_netplay_take_state(4,st);
+                                    for(int pi=0;pi<gn;pi++){
+                                        struct player *pl=g_playerPointers[pi];
+                                        for(int k=0;k<4;k++)g_playerPlayerData[pi].kill_counts[k]=st[pi].kills[k];
+                                        if(!pl || !pl->prop)continue;
+                                        f32 dx=st[pi].x-pl->prop->pos.x,dz=st[pi].z-pl->prop->pos.z;
+                                        int respawned=(!st[pi].dead && pl->bonddead!=0);
+                                        int died=(st[pi].dead && pl->bonddead==0);
+                                        if(died){pl->bonddead=1;}
+                                        else if(respawned){
+                                            pl->bonddead=0;pl->deathanimfinished=0;pl->redbloodfinished=0;
+                                        }
+                                        f32 thresh=(pi==lp)?22500.f:225.f;
+                                        if(respawned || (dx*dx+dz*dz)>thresh){
+                                            coord3d np_pos={st[pi].x,st[pi].y,st[pi].z};
+                                            struct StandTile *nst=stanFindFloorTileBelowY(st[pi].x,st[pi].y+100.f,st[pi].z,0.f);
+                                            if(!nst)nst=pl->prop->stan;
+                                            change_player_pos_to_target(&pl->field_488,&np_pos,nst);
+                                            pl->prop->pos.x=pl->bondprevpos.x=st[pi].x;
+                                            pl->prop->pos.y=pl->bondprevpos.y=st[pi].y;
+                                            pl->prop->pos.z=pl->bondprevpos.z=st[pi].z;
+                                            pl->prop->stan=nst;
+                                            if(nst){pl->prop->rooms[0]=nst->room;pl->prop->rooms[1]=0xFFU;}
+                                            if(pi!=lp || respawned)pl->vv_theta=st[pi].yaw_deg;
+                                            {f32 ang=pl->vv_theta*(6.2831855f/360.0f);pl->field_488.theta_transform.x=-sinf(ang);pl->field_488.theta_transform.y=0.0f;pl->field_488.theta_transform.z=cosf(ang);}
+                                        }
+                                        if(!st[pi].dead)pl->bondhealth=(f32)st[pi].health_pct*0.01f;
+                                        if(pi!=lp || respawned){
+                                            pl->vv_theta=st[pi].yaw_deg;
+                                            f32 ang=pl->vv_theta*(6.2831855f/360.0f);
+                                            pl->field_488.theta_transform.x=-sinf(ang);
+                                            pl->field_488.theta_transform.y=0.0f;
+                                            pl->field_488.theta_transform.z=cosf(ang);
+                                        }
+                                        if(st[pi].weapon_right>0 && pl->hands[0].weaponnum!=st[pi].weapon_right){
+                                            int saved_cur=get_cur_playernum();
+                                            set_cur_player(pi);
+                                            currentPlayerUnEquipWeaponWrapper(0,st[pi].weapon_right);
+                                            set_cur_player(saved_cur);
+                                        }
+                                    }
+                                }
+                            }'''
+        text=text.replace(old,'                            uint64_t native_scene_profile=native_work_profile_begin();\n                            unsigned long long native_scene_start=native_game_scene_built?sysGetMicroseconds():0;\n                            u64 netplay_saved_rng=g_randomSeed;\n'+old+'\n                            if(eog_netplay_is_active && eog_netplay_is_active())g_randomSeed=netplay_saved_rng;\n'+sync_code+'\n                            native_work_profile_end(NATIVE_WORK_SCENE,native_scene_profile);\n                            if(native_game_scene_built)native_game_scene_built(sysGetMicroseconds()-native_scene_start);')
         dest=BUILD/'overlay/boss.c';dest.parent.mkdir(exist_ok=True);dest.write_text(text)
         (dest.parent/'boss.patch').write_text(''.join(difflib.unified_diff(source.read_text().splitlines(True),text.splitlines(True),fromfile='upstream/src/boss.c',tofile='native/src/boss.c')))
+        return dest
+    if str(rel)=='src/joy.c':
+        text='extern int eog_netplay_is_active(void) __attribute__((weak));\n'+source.read_text()
+        poll_old='    if (g_ContInitDone && osRecvMesg(&g_ContInputMessageQueue, &msg, 0) == 0)'
+        assert text.count(poll_old)==1
+        text=text.replace(poll_old,'    if (!(eog_netplay_is_active && eog_netplay_is_active()) && g_ContInitDone && osRecvMesg(&g_ContInputMessageQueue, &msg, 0) == 0)')
+        text+='\nvoid joyNetplayRefresh(u8 mask){int idx=(g_ContData[0].nextlast+1)%20;g_ConnectedControllers=mask;osContStartReadData(NULL);osContGetReadData(g_ContData[0].samples[idx].pads);g_ContData[0].nextsecondlast=g_ContData[0].nextlast;g_ContData[0].nextlast=idx;}\n'
+        dest=BUILD/'overlay/joy.c';dest.parent.mkdir(exist_ok=True);dest.write_text(text)
+        return dest
+    if str(rel)=='src/game/frametiming.c':
+        text='extern int eog_netplay_is_active(void) __attribute__((weak));\n'+source.read_text()
+        old='  updateFrameCounters(nextFrameTime);'
+        assert text.count(old)==1
+        text=text.replace(old,'  if(eog_netplay_is_active && eog_netplay_is_active())nextFrameTime=2;\n'+old)
+        dest=BUILD/'overlay/frametiming.c';dest.parent.mkdir(exist_ok=True);dest.write_text(text)
         return dest
     if str(rel)=='src/game/model.c':
         text=source.read_text()
