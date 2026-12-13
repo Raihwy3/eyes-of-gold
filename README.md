@@ -90,6 +90,10 @@ An isolated checkout has been built successfully with the installed devkitPro to
 
 More details: [ROM conversion](native-engine/CONSOLE-ASSET-CONVERSION.md), [asset checks](docs/rom-data-release.md), and [what is included in this repository](SOURCE-RELEASE.md).
 
+## AI Usage Disclaimer
+
+AI coding tools were used during the development, porting, debugging, testing, and documentation of the Nintendo 3DS platform layer (`platform/3ds/`) and project organization. All changes are compiled with standard toolchains and verified via automated checks, emulator runs, and real Nintendo 3DS hardware testing.
+
 ## Credits and licenses
 
 This project builds on the work of the GoldenEye decompilation and PC-port contributors. Component credits and license sources are listed in [SOURCES.txt](native-engine/distribution/licenses/SOURCES.txt).
@@ -98,4 +102,8 @@ The original Eyes of Gold additions are MIT licensed. The inherited engine code 
 
 Eyes of Gold is an unofficial fan project and is not affiliated with Nintendo, Rare or the James Bond rights holders.
 
-Disclosure: AI tools were used during the development and organization of this project.
+## Support my work
+
+If you enjoy my ports and mods and would like to support my future projects, you can now do so through Ko-fi! Donations are 100% optional, and my projects will remain freely available til the end of the world.
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20me-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/raihwy3)
