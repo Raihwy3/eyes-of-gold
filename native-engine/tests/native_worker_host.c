@@ -27,6 +27,8 @@ static Thread threadCreate(void (*entry)(void *),void *arg,size_t stack,int prio
  return creation_allowed?(Thread)&entry_calls:NULL;
 }
 static void sysLogPrintf(int level,const char *fmt,...) {(void)level;(void)fmt;}
+static int direct_active;
+static int native_audio_direct_active(void){return direct_active;}
 #include "native-worker-creation.h"
 static void *worker(void *arg){assert(arg==&entry_calls);entry_calls++;return NULL;}
 int main(void) {
@@ -58,6 +60,22 @@ int main(void) {
    if(started){assert(last_core==(newer?0:1) && last_priority==48);created_entry(created_arg);assert(entry_calls==1 && (newer || reported==allowance_max));}
   }
  }
- puts("PASS actual render creation helper: New-only core 2, retained stack/priority, trampoline argument, failure fallback and old-model bypass");
- puts("PASS actual audio creation helper: New models explicitly core 0 without APT syscore negotiation; old/unknown models retain core 1 and 89/50/30 negotiation; priority 0x30 above game/render workers, original entry/argument/stack and failure fallback");
+ direct_active=1;
+ for(console_model=0;console_model<=5;console_model++)for(unsigned cap=0;cap<4;cap++) {
+  allowance_max=cap==0?0:cap==1?30:cap==2?50:89;
+  int newer=native_console_is_new(console_model);
+  for(creation_allowed=0;creation_allowed<2;creation_allowed++) {
+   attempts=entry_calls=allowance_calls=reported=0;
+   assert(native_platform_start_audio(worker,&entry_calls,128*1024)==creation_allowed);
+   assert(last_core==0 && last_priority==48 && !allowance_calls);
+   int started=native_platform_start_render(worker,&entry_calls,128*1024);
+   assert(started==(creation_allowed && (newer || allowance_max>=50)));
+   assert(allowance_calls==(newer?0:cap==3?1:2));
+   if(started) {
+    assert(last_core==(newer?2:1) && last_priority==63);
+    created_entry(created_arg);assert(entry_calls==1);
+   }
+  }
+ }
+ puts("PASS worker placement, original PCM and direct ADPCM, console models, CPU limits, entry arguments and thread failure");
 }

@@ -1,40 +1,43 @@
-"""Route original per-voice dry PCM to NDSP while retaining wet/reverb state."""
-def mixer(text):
-    text='#include "native_dsp_mix.h"\n#include "synthInternals.h"\n'+text
-    needle='    for (i = 0; i < nsamples; i++) {'
-    assert text.count(needle)==1
-    text=text.replace(needle,'''    s16 *native_dry=NULL;
-    if(sCtx.out>=AL_MAIN_L_OUT && !(sCtx.out&1))
-        native_dry=native_dsp_mix_target((uintptr_t)saved,(sCtx.out-AL_MAIN_L_OUT)/2,nsamples);
-'''+needle)
-    old='''        dry[0][i] = mixerClamp16(dry[0][i] + (((s32)insamp * gain[0]) >> 15));
-        dry[1][i] = mixerClamp16(dry[1][i] + (((s32)insamp * gain[1]) >> 15));'''
-    assert text.count(old)==1
-    text=text.replace(old,'''        if(native_dry) {
-            native_dry[i*2]=mixerClamp16(((s32)insamp*gain[0])>>15);
-            native_dry[i*2+1]=mixerClamp16(((s32)insamp*gain[1])>>15);
-        }else {
-'''+old+'''
-        }''')
-    text += """
-/* Native extension: preserve the original wet send, bypass only its CPU FX. */
-int native_audio_dsp_fx_pull(unsigned frames){
-    s16 *left=DMEM_S16(AL_AUX_L_OUT),*right=DMEM_S16(AL_AUX_R_OUT);
-    if(!native_dsp_mix_capture_wet(left,right,frames))return 0;
-    memset(left,0,frames*sizeof(*left));memset(right,0,frames*sizeof(*right));return 1;
-}
-"""
-    return text
-
-def reverb(text):
-    text='#include "native_dsp_mix.h"\n'+text
-    old='    ptr = (*source->handler)(source, outp, outCount, sampleOffset, p);'
-    assert text.count(old)==1
-    return text.replace(old,old+'\n    if(native_audio_dsp_fx_pull(outCount))return ptr;')
-
+"""Synchronize direct ADPCM control events with the main audio bus."""
 def synth(text):
     text='#include "native_dsp_mix.h"\n'+text
     needle='        outLen -= nOut;'
     assert text.count(needle)==1
     text=text.replace(needle,'        native_dsp_mix_advance(nOut);\n'+needle)
+    return text
+
+def envelope(text):
+    """Keep the event clock for instrument and effect starts."""
+    text='#include "native_direct_sfx.h"\n'+text
+    def before(anchor, code):
+        nonlocal text
+        assert text.count(anchor)==1, anchor
+        text=text.replace(anchor,code+'\n'+anchor)
+    before('                  if (param->unity)', '                  native_direct_start(e,(uintptr_t)param->wave->base);')
+    before('                  if (p->unity)', '                  native_direct_start(e,(uintptr_t)p->wave->base);')
+    before('          e->motion = AL_STOPPED;', '          native_direct_start(e,0);')
+    before('                _freePVoice(drvr, (PVoice *)param->pvoice);','                native_direct_start(e,0);')
+    before('    ptr = (*source->handler)(source, inp, outCount, sampleOffset, p);', '''
+    if (native_direct_candidate(e)) {
+        ALResampler *resampler=(ALResampler *)source;
+        if (e->first) {
+            e->ltgt=(e->volume*eqpower[e->pan])>>15;
+            e->rtgt=(e->volume*eqpower[EQPOWER_LENGTH-e->pan-1])>>15;
+            e->lratm=_getRate(e->cvolL,e->ltgt,e->segEnd,&e->lratl);
+            e->rratm=_getRate(e->cvolR,e->rtgt,e->segEnd,&e->rratl);
+        }
+        /* Evaluate the same linear ramp at the midpoint of this pull. */
+        s32 mid=e->delta+outCount/2;
+        float frac=mid>=e->segEnd?1.f:(float)mid/e->segEnd;
+        float scale=1.f/32768.f;
+        float l=(e->cvolL+(e->ltgt-e->cvolL)*frac)*scale;
+        float r=(e->cvolR+(e->rtgt-e->cvolR)*frac)*scale;
+        if(native_direct_pull(e,*outp/2,outCount,e->dryamt,e->wetamt,
+                              resampler->upitch?1.f:resampler->ratio,l,r)){
+            e->first=0;
+            *inp+=outCount<<1;
+            return ptr;
+        }
+    }
+''')
     return text

@@ -9,17 +9,30 @@ struct NativeSceneryBatches {
     struct Word {uint32_t w0,w1;};
     struct Triangle {uint8_t a,b,c;};
     struct Entry {unsigned hash,words,count;Word commands[max_commands];Triangle triangles[max_triangles];};
+    // TRI4 encodes four-bit indices. TRI1 encodes byte indices scaled
+    // by ten. Keep the serialized Entry layout unchanged for older caches.
+    static uint32_t vertex_mask(const Entry &e) {return vertex_mask(e.triangles,e.count);}
+    static uint32_t vertex_mask(const Triangle *triangles,unsigned count) {
+        uint32_t mask=0;
+        for(unsigned i=0;i<count;++i) {
+            const auto &t=triangles[i];
+            if((t.a|t.b|t.c)>=32)return 0;
+            mask|=(1u<<t.a)|(1u<<t.b)|(1u<<t.c);
+        }
+        return mask;
+    }
     Entry entries[64]{};
+    uint32_t masks[64]{};
     unsigned hits=0,builds=0;
     void begin_frame(){hits=builds=0;}
-    const Entry &get(const Word *words,unsigned count,uint8_t tri1,uint8_t tri4) {
+    const Entry &get(const Word *words,unsigned count,uint8_t tri1,uint8_t tri4,uint32_t *mask=nullptr) {
         uint32_t hash=count;
         for(unsigned i=0;i<count;i++) {
             hash=(hash^words[i].w0)*16777619u;
             hash=(hash^words[i].w1)*16777619u;
         }
         hash^=hash>>16;auto &entry=entries[hash%64];
-        if(entry.words==count && entry.hash==hash && !memcmp(entry.commands,words,count*sizeof(Word))) {hits++;return entry;}
+        if(entry.words==count && entry.hash==hash && !memcmp(entry.commands,words,count*sizeof(Word))) {if(mask)*mask=masks[hash%64];hits++;return entry;}
         entry.hash=hash;entry.words=count;entry.count=0;memcpy(entry.commands,words,count*sizeof(Word));
         for(unsigned i=0;i<count;i++) {
             const auto &w=words[i];unsigned op=w.w0>>24;
@@ -29,6 +42,8 @@ struct NativeSceneryBatches {
                 if(a || b || c)entry.triangles[entry.count++]={a,b,c};
             }
         }
+        masks[hash%64]=vertex_mask(entry);
+        if(mask)*mask=masks[hash%64];
         builds++;return entry;
     }
 };

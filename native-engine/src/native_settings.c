@@ -11,7 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/time.h>
-static int style=-1,crosshair,watch_colour,aspect=-1,aa=1,fps_limit=60,sensitivity=250,sharpness=0,vignette=0,bloom=0,grain=0,skin=0,glass=1,lod=1,view_distance=2;
+static int style=-1,crosshair,watch_colour,aspect=-1,aa=1,wide_mode=0,gpu_rooms=1,fps_limit=60,sensitivity=250,sharpness=0,vignette=0,bloom=0,grain=0,skin=0,glass=1,lod=1,view_distance=2;
 static int stick_deadzone[2]={8,8};
 int native_setting_stick_deadzone(int stick){return __atomic_load_n(&stick_deadzone[stick!=0],__ATOMIC_RELAXED);}
 static int watch_clock;
@@ -58,8 +58,7 @@ static int gyro_mode,gyro_sensitivity=250,touch_sensitivity=250;
 int native_setting_touch_sensitivity(void){return __atomic_load_n(&touch_sensitivity,__ATOMIC_RELAXED);}
 int native_setting_gyro(void){return __atomic_load_n(&gyro_mode,__ATOMIC_RELAXED);}
 int native_setting_gyro_sensitivity(void){return __atomic_load_n(&gyro_sensitivity,__ATOMIC_RELAXED);}
-static int dynamic_lod=1,vignette_mode,audio_mixer=1;
-int native_setting_audio_mixer(void){return __atomic_load_n(&audio_mixer,__ATOMIC_RELAXED);}
+static int dynamic_lod=1,vignette_mode;
 static int randomiser,randomiser_seed=1;
 int native_setting_randomiser(void){return __atomic_load_n(&randomiser,__ATOMIC_RELAXED);}
 int native_setting_randomiser_seed(void){return __atomic_load_n(&randomiser_seed,__ATOMIC_RELAXED);}
@@ -115,6 +114,12 @@ int native_setting_sharpness(void){return __atomic_load_n(&sharpness,__ATOMIC_RE
 int native_setting_sensitivity(void){return __atomic_load_n(&sensitivity,__ATOMIC_RELAXED);}
 int native_setting_fps(void){return __atomic_load_n(&fps_limit,__ATOMIC_RELAXED);}
 int native_setting_aa(void){return __atomic_load_n(&aa,__ATOMIC_RELAXED);}
+/* RGB565 top targets can hang on hardware. Accept legacy settings files
+ * but keep startup and live changes on the standard framebuffer path.
+ * Retain the renderer API for the isolated framebuffer tests. */
+int native_setting_fast_color(void){return 0;}
+int native_setting_gpu_rooms(void){return __atomic_load_n(&gpu_rooms,__ATOMIC_RELAXED);}
+int native_setting_wide_mode(void){return __atomic_load_n(&wide_mode,__ATOMIC_RELAXED);}
 int native_setting_game(int index){return index==7?native_setting_aspect():index>=0 && index<7?__atomic_load_n(&game_values[index],__ATOMIC_RELAXED):-1;}
 int native_setting_volume(int effects){return __atomic_load_n(&volumes[effects!=0],__ATOMIC_RELAXED);}
 static void save(void) {
@@ -141,7 +146,9 @@ static void save(void) {
     if(fprintf(f,"stereo_strength=%d\n",native_setting_stereo_strength())<0)ok=0;
     if(fprintf(f,"touch_sensitivity=%d\n",native_setting_touch_sensitivity())<0)ok=0;
     if(fprintf(f,"gyro_mode=%d\ngyro_sensitivity=%d\n",native_setting_gyro(),native_setting_gyro_sensitivity())<0)ok=0;
-    if(fprintf(f,"audio_mixer=%d\n",native_setting_audio_mixer())<0)ok=0;
+    if(fprintf(f,"fast_color=%d\n",native_setting_fast_color())<0)ok=0;
+    if(fprintf(f,"gpu_rooms_v2=%d\n",native_setting_gpu_rooms())<0)ok=0;
+    if(fprintf(f,"wide_mode=%d\n",native_setting_wide_mode())<0)ok=0;
     if(fprintf(f,"guard_visibility=%d\nguard_ai_hz=%d\n",native_setting_guard_visibility(),native_setting_guard_ai_hz())<0)ok=0;
     if(fprintf(f,"randomiser=%d\nrandomiser_seed=%d\n",native_setting_randomiser(),native_setting_randomiser_seed())<0)ok=0;
     if(fprintf(f,"subsistence=%d\n",native_setting_subsistence())<0)ok=0;
@@ -179,7 +186,6 @@ void native_setting_set_custom_bind(int slot,int v){if(slot>=0 && slot<6)update(
 void native_setting_set_custom_digital_aim(int v){update(&custom_digital_aim,v,0,2);}
 void native_setting_set_custom_digital_move(int v){update(&custom_digital_move,v,0,2);}
 void native_setting_set_swap_sticks(int v){update(&swap_sticks,v,0,1);}
-void native_setting_set_audio_mixer(int v){update(&audio_mixer,v,0,3);}
 void native_setting_set_skin(int v){update(&skin,v,0,4);}
 void native_setting_set_lod(int v){if(v==4 && native_setting_lod()!=4)native_setting_dynamic_lod(1);update(&lod,v,0,4);}
 void native_setting_set_vignette_mode(int v){update(&vignette_mode,v,0,3);}
@@ -218,6 +224,9 @@ void native_setting_set_gyro_sensitivity(int v){if(v%25==0)update(&gyro_sensitiv
 void native_setting_set_sensitivity(int v){if(v%25==0)update(&sensitivity,v,25,1000);}
 void native_setting_set_fps(int v){if(v==30 || v==60)update(&fps_limit,v,30,60);}
 void native_setting_set_aa(int v){update(&aa,v,0,1);}
+void native_setting_set_fast_color(int v){(void)v;}
+void native_setting_set_gpu_rooms(int v){update(&gpu_rooms,v,0,1);}
+void native_setting_set_wide_mode(int v){update(&wide_mode,v,0,1);}
 void native_setting_set_game(int index,int v){if(index==7)native_setting_set_aspect(v);else if(index>=0 && index<7)update(&game_values[index],v,0,index==6?2:1);}
 void native_setting_set_volume(int effects,int v){update(&volumes[effects!=0],v,0,32767);}
 void native_setting_set_watch_clock(int v){update(&watch_clock,v,0,1);}
@@ -232,10 +241,10 @@ void native_settings_init(const char *directory) {
     stereo_auto=1;stereo_convergence=100;stereo_comfort=0;stereo_hud_depth=75;stereo_crosshair_hud=0;stereo_ghost_contrast=100;stereo_black_floor=0;
     aim_movement=0;stereo_strength=100;
     gyro_filter=always_crosshair=0;vertical_sensitivity=250;flick_stick=0;gyro_mode=0;gyro_sensitivity=250;touch_sensitivity=250;
-    randomiser=0;randomiser_seed=1;subsistence=0;guard_visibility=0;guard_ai_hz=30;unlock_all=0;mp_bots=0;audio_mixer=1;dynamic_lod=1;vignette_mode=0;render_state=0;
+    randomiser=0;randomiser_seed=1;subsistence=0;guard_visibility=0;guard_ai_hz=30;unlock_all=0;mp_bots=0;dynamic_lod=1;vignette_mode=0;render_state=0;
     custom_sticks=0;custom_digital_aim=0;custom_digital_move=0;swap_sticks=0;
     custom_binds[0]=6;custom_binds[1]=5;custom_binds[2]=1;custom_binds[3]=2;custom_binds[4]=3;custom_binds[5]=4;
-    style=-1;crosshair=watch_colour=0;aspect=-1;aa=1;fps_limit=60;sensitivity=250;sharpness=vignette=bloom=grain=skin=0;glass=1;lod=1;view_distance=2;settings_path[0]=0;config_missing=0;
+    style=-1;crosshair=watch_colour=0;aspect=-1;aa=1;wide_mode=0;gpu_rooms=1;fps_limit=60;sensitivity=250;sharpness=vignette=bloom=grain=skin=0;glass=1;lod=1;view_distance=2;settings_path[0]=0;config_missing=0;
     for(int i=0;i<7;i++)game_values[i]=-1;
     volumes[0]=volumes[1]=-1;
     if(!directory || snprintf(settings_path,sizeof settings_path,"%s/native-options.ini",directory)>=(int)sizeof settings_path){settings_path[0]=0;return;}
@@ -253,8 +262,11 @@ void native_settings_init(const char *directory) {
     int deadzones[2]={8,8};
     int strength=100;
     int space=0,axis=0,lock=0,sway=0,steady=1,aimmove=0;
-    int flick=0,touchsens=250,gyromode=0,gyrosens=250,mixer=1,unlocked=0,mpbots=0,guardvisible=0,guardhz=30,subs=0,rando=0,seed=1;
-    int csticks=0,cdigaim=0,cdigmove=0,cswap=0,cbinds[6]={6,5,1,2,3,4};
+    int load_sr_unused=0;
+    int flick=0,touchsens=250,gyromode=0,gyrosens=250,unlocked=0,mpbots=0,guardvisible=0,guardhz=30,subs=0,rando=0,seed=1;
+    /* Old gpu_rooms=0 was the CPU default. Only an explicit choice saved
+     * by this version overrides the new default. */
+    int csticks=0,cdigaim=0,cdigmove=0,cswap=0,cbinds[6]={6,5,1,2,3,4},load_fast_color=0,load_gpu_rooms=1,load_wide_mode=0;
     int games[7]={-1,-1,-1,-1,-1,-1,-1},music=-1,effects=-1;
     int ok=fgets(line,sizeof line,f)!=NULL && !memcmp(line,"EOGSETTINGS1\n",13);
     unsigned found=0;
@@ -320,7 +332,15 @@ void native_settings_init(const char *directory) {
         else if(sscanf(line,"bind_weapon=%d",&cbinds[3])==1){}
         else if(sscanf(line,"bind_reload=%d",&cbinds[4])==1){}
         else if(sscanf(line,"bind_crouch=%d",&cbinds[5])==1){}
-        else if(sscanf(line,"audio_mixer=%d",&mixer)==1){}
+        else if(sscanf(line,"picasr=%d",&load_sr_unused)==1){}
+        else if(sscanf(line,"picasr_scale=%d",&load_sr_unused)==1){}
+        else if(sscanf(line,"picasr_mode=%d",&load_sr_unused)==1){}
+        else if(sscanf(line,"picasr_radius=%d",&load_sr_unused)==1){}
+        else if(sscanf(line,"picasr_aa=%d",&load_sr_unused)==1){}
+        else if(sscanf(line,"picasr_wide=%d",&load_sr_unused)==1){}
+        else if(sscanf(line,"fast_color=%d",&load_fast_color)==1){}
+        else if(sscanf(line,"gpu_rooms_v2=%d",&load_gpu_rooms)==1){}
+        else if(sscanf(line,"wide_mode=%d",&load_wide_mode)==1){}
         else {int index,value;if(sscanf(line,"game_option_%d=%d",&index,&value)==2 && index>=0 && index<7)games[index]=value;}
     }
     ok=ok && !ferror(f) && (found&15)==15 && s>=-1 && s<=11 && c>=0 && c<=6 && w>=0 && w<=6 && a>=-1 && a<=2 && q>=0 && q<=1;
@@ -332,7 +352,10 @@ void native_settings_init(const char *directory) {
     if(load_crosshair_shape<0 || load_crosshair_shape>7)ok=0;
     if(guardvisible<0 || guardvisible>1 || (guardhz!=30 && guardhz!=15 && guardhz!=5))ok=0;
     if(rando<0 || rando>1 || seed<1 || seed>999999)ok=0;
-    if(subs<0 || subs>1 || unlocked<0 || unlocked>1 || mpbots<0 || mpbots>2 || mixer<0 || mixer>3)ok=0;
+    if(subs<0 || subs>1 || unlocked<0 || unlocked>1 || mpbots<0 || mpbots>2)ok=0;
+    if(load_fast_color<0 || load_fast_color>1)ok=0;
+    (void)load_sr_unused;
+    if(load_gpu_rooms<0 || load_gpu_rooms>1 || load_wide_mode<0 || load_wide_mode>1)ok=0;
     if(fps!=30 && fps!=60)ok=0;
     if(space<0 || space>2 || axis<0 || axis>1 || lock<0 || lock>1 || sway<0 || sway>1 || steady<0 || steady>1)ok=0;
     if(aimmove<0 || aimmove>1)ok=0;
@@ -353,7 +376,7 @@ void native_settings_init(const char *directory) {
     for(int i=0;i<7;i++)if(games[i]<-1 || games[i]>(i==6?2:1))ok=0;
     if(music< -1 || music>32767 || effects< -1 || effects>32767)ok=0;
     fclose(f);
-    if(ok){stick_deadzone[0]=deadzones[0];stick_deadzone[1]=deadzones[1];swap_sticks=cswap;custom_sticks=csticks;custom_digital_aim=cdigaim;custom_digital_move=cdigmove;memcpy(custom_binds,cbinds,sizeof custom_binds);watch_clock=load_watch_clock;crosshair_opacity=load_crosshair_opacity;crosshair_shape=load_crosshair_shape;stereo_auto=load_stereo_auto;stereo_convergence=load_stereo_convergence;stereo_comfort=load_stereo_comfort;stereo_hud_depth=load_stereo_hud_depth;stereo_crosshair_hud=load_stereo_crosshair_hud;stereo_ghost_contrast=load_stereo_ghost_contrast;stereo_black_floor=load_stereo_black_floor;gyro_filter=filter;always_crosshair=persistent;vertical_sensitivity=vertical;stereo_strength=strength;aim_movement=aimmove;gyro_space=space;gyro_axis=axis;aim_lock=lock;stamina_sway=sway;steady_scope=steady;flick_stick=flick;touch_sensitivity=touchsens;gyro_mode=gyromode;gyro_sensitivity=gyrosens>400?400:gyrosens;randomiser=rando;randomiser_seed=seed;subsistence=subs;guard_visibility=guardvisible;guard_ai_hz=guardhz;unlock_all=unlocked;mp_bots=mpbots;audio_mixer=mixer;style=s;crosshair=c;watch_colour=w;aspect=a;aa=q;fps_limit=fps;sensitivity=sens;sharpness=sharp;vignette=vig;vignette_mode=vigmode;bloom=glow;grain=noise;skin=watchskin;glass=glassdetail==2?1:glassdetail;lod=lodstrength;view_distance=viewdistance;memcpy(game_values,games,sizeof games);volumes[0]=music;volumes[1]=effects;}
+    if(ok){wide_mode=load_wide_mode;gpu_rooms=load_gpu_rooms;stick_deadzone[0]=deadzones[0];stick_deadzone[1]=deadzones[1];swap_sticks=cswap;custom_sticks=csticks;custom_digital_aim=cdigaim;custom_digital_move=cdigmove;memcpy(custom_binds,cbinds,sizeof custom_binds);watch_clock=load_watch_clock;crosshair_opacity=load_crosshair_opacity;crosshair_shape=load_crosshair_shape;stereo_auto=load_stereo_auto;stereo_convergence=load_stereo_convergence;stereo_comfort=load_stereo_comfort;stereo_hud_depth=load_stereo_hud_depth;stereo_crosshair_hud=load_stereo_crosshair_hud;stereo_ghost_contrast=load_stereo_ghost_contrast;stereo_black_floor=load_stereo_black_floor;gyro_filter=filter;always_crosshair=persistent;vertical_sensitivity=vertical;stereo_strength=strength;aim_movement=aimmove;gyro_space=space;gyro_axis=axis;aim_lock=lock;stamina_sway=sway;steady_scope=steady;flick_stick=flick;touch_sensitivity=touchsens;gyro_mode=gyromode;gyro_sensitivity=gyrosens>400?400:gyrosens;randomiser=rando;randomiser_seed=seed;subsistence=subs;guard_visibility=guardvisible;guard_ai_hz=guardhz;unlock_all=unlocked;mp_bots=mpbots;style=s;crosshair=c;watch_colour=w;aspect=a;aa=q;fps_limit=fps;sensitivity=sens;sharpness=sharp;vignette=vig;vignette_mode=vigmode;bloom=glow;grain=noise;skin=watchskin;glass=glassdetail==2?1:glassdetail;lod=lodstrength;view_distance=viewdistance;memcpy(game_values,games,sizeof games);volumes[0]=music;volumes[1]=effects;}
 }
 int native_settings_apply_console_defaults(int model) {
     /* Existence, not parse success, controls first-launch detection. Never
@@ -389,7 +412,7 @@ const char *native_string(unsigned id) {
 
 /* UI order is independent of persistent option identifiers. */
 int native_menu_option_at(int index) {
-    static const unsigned char rows[]={0,15,42,31,29,30,33,34,41,35,32,39,36,37,38,43,3,4,5,6,7,9,14,10,13,22,23,21,27,28,40,44,45,46,47,48,49,50,8,11,16,17,24,18,19,12,20,1,2,25,26,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65};
+    static const unsigned char rows[]={0,15,42,31,29,30,33,34,41,35,32,39,36,37,38,43,3,4,5,6,7,9,14,10,13,22,23,21,27,28,40,44,45,46,47,48,49,50,8,11,16,17,24,18,19,12,20,1,2,26,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67};
     return index>=0 && index<(int)sizeof rows?rows[index]:-1;
 }
 
@@ -398,11 +421,11 @@ int native_menu_option_at(int index) {
 #include "native_menu_options.h"
 static const int native_category_rows[][20]={
     {0,3,4,5,7,15,42,31,NATIVE_MENU_GYRO_ENTRY,32,39,63,64,65,-1},
-    {9,10,14,13,-1},
-    {22,23,21,-1},
+    {9,10,14,13,67,-1},
+    {22,23,21,66,-1},
     {16,17,24,18,19,-1},
     {40,44,45,46,47,48,49,50,-1},
-    {1,2,25,-1},
+    {1,2,-1},
     {6,8,51,11,52,12,20,-1},
     {36,37,38,43,-1},
     {27,28,53,26,-1},

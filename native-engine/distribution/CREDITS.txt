@@ -42,7 +42,7 @@ license documents. This credits file supplements those notices.
 The original game was made by Rare. GoldenEye 007 and its assets belong to
 their respective rights holders; game assets are supplied through the user's ROM.
 
-OpenDSP by Cellenseres (BSD 2-Clause) supplies the optional open DSP firmware,
+OpenDSP by Cellenseres (BSD 2-Clause) supplies the bundled open DSP firmware,
 NDSP-compatible playback, DSP reverb and DSP-load statistics.
 https://github.com/Cellenseres/OpenDSP
 Pinned revision: a15c8615c1659f34bfb2b38df69a9860f4cc7080.

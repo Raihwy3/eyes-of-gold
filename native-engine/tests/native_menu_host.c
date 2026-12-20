@@ -192,12 +192,9 @@ static void check_bottom_watch(void) {
     bottom_command=(struct EogBottomCommand){403,EOG_BOTTOM_BACK,0,1};command_pending=1;injected=0;
     native_bottom_watch_publish();assert(!native_watch_advanced && !injected && captured.context==203 && captured.count==11);
     bottom_command=(struct EogBottomCommand){203,EOG_BOTTOM_ACTIVATE,7,1};command_pending=1;
-    native_bottom_watch_publish();assert(native_watch_audio && captured.context==603 && captured.count==4);
-    assert(captured.rows[0].tag==1 && captured.rows[1].tag==2 && captured.rows[2].tag==25);
-    int mixer=native_setting_audio_mixer();
+    native_bottom_watch_publish();assert(native_watch_audio && captured.context==603 && captured.count==3);
+    assert(captured.rows[0].tag==1 && captured.rows[1].tag==2 && captured.rows[2].tag==NATIVE_WATCH_BACK);
     bottom_command=(struct EogBottomCommand){603,EOG_BOTTOM_ACTIVATE,2,1};command_pending=1;
-    native_bottom_watch_publish();assert(native_setting_audio_mixer()==(mixer+1)%4);
-    bottom_command=(struct EogBottomCommand){603,EOG_BOTTOM_BACK,0,0};command_pending=1;
     native_bottom_watch_publish();assert(!native_watch_audio && captured.context==203 && native_watch_nav.selected==7);
     bottom_command=(struct EogBottomCommand){203,EOG_BOTTOM_PAGE,4,0};command_pending=1;
     native_bottom_watch_publish();assert(captured.count==5);
@@ -325,6 +322,11 @@ int main(void) {
     native_menu_option_change(0,1);assert(native_setting_style()==10 && test_player.cur_player_control_type_0==10);
     native_menu_option_change(0,1);assert(native_setting_style()==11 && test_player.cur_player_control_type_0==11);
     native_menu_option_change(63,1);assert(native_setting_swap_sticks()==1);
+    assert(!strcmp(native_menu_option_label(67),"Wide 800x240\n"));
+    assert(!strcmp(native_menu_option_text(67,sensitivity_text,sizeof sensitivity_text),"Off\n"));
+    native_menu_option_change(67,1);assert(native_setting_wide_mode() && !native_setting_fast_color());
+    native_menu_option_change(67,-1);assert(!native_setting_wide_mode());
+    assert(!strcmp(native_menu_option_text(67,sensitivity_text,sizeof sensitivity_text),"Off\n"));
     native_menu_option_change(54,1);assert(native_setting_custom_sticks()==1);
     native_menu_option_change(55,2);assert(native_setting_custom_bind(0)==8); /* ZR */
     native_menu_option_change(61,1);assert(native_setting_custom_digital_aim()==1);
@@ -362,7 +364,6 @@ int main(void) {
     native_setting_dynamic_lod(3);assert(native_setting_lod_strength()==3 && native_setting_lod()==4);
     native_menu_option_change(24,1);native_menu_option_change(24,1);native_menu_option_change(24,1);
     assert(native_setting_vignette_mode()==3 && !strcmp(native_menu_option_text(24,unused,sizeof unused),"Crouch/Zoom\n"));
-    native_menu_option_change(25,1);assert(native_setting_audio_mixer()==2);
     assert(!native_setting_unlock_all());
     native_menu_option_change(26,1);assert(native_setting_unlock_all());
     assert(!strcmp(native_menu_option_label(26),"Unlock everything\n"));
@@ -373,6 +374,10 @@ int main(void) {
     native_menu_option_change(28,1);assert(native_setting_guard_ai_hz()==30);
     native_menu_option_change(28,-1);assert(native_setting_guard_ai_hz()==5);
     assert(!strcmp(native_menu_option_text(28,unused,sizeof unused),"5 Hz\n"));
+    assert(!strcmp(native_menu_option_label(66),"GPU rooms\n"));
+    assert(native_setting_gpu_rooms() && !strcmp(native_menu_option_text(66,unused,sizeof unused),"On\n"));
+    native_menu_option_change(66,1);
+    assert(!native_setting_gpu_rooms() && !strcmp(native_menu_option_text(66,unused,sizeof unused),"Off\n"));
     int expected[NATIVE_MENU_OPTIONS_COUNT];for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++)expected[i]=native_menu_option_value(i);
     native_settings_init(directory);
     for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++){assert(native_menu_option_value(i)==expected[i]);char b[32];assert(native_menu_option_text(i,b,sizeof b));}

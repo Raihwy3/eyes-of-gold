@@ -6,6 +6,7 @@ extern "C" {
 int native_graphics_init(void);
 /* Startup-only diagnostic: background CPU reference, other GPU paths kept. */
 void native_graphics_reference_background(int enabled);
+void native_graphics_reference_background_forced(int enabled);
 void native_graphics_set_native_resolution(int width,int height);
 void native_graphics_render(void *commands);
 void native_graphics_shutdown(void);

@@ -25,6 +25,13 @@ int main(int argc,char **argv) {
      assert(!memcmp(e->triangles[1],mid.data(),mid.size()*3) && !memcmp(e->triangles[2],far.data(),far.size()*3) && !memcmp(e->triangles[3],distant.data(),distant.size()*3));
      assert(!lookup.builds && lookup.hits==1 && !lookup.deferred);
    }
+   bool used[128]={};
+   for(auto t:tri)used[t.a]=used[t.b]=used[t.c]=true;
+   for(unsigned i=0;i<128;i++)if(!used[i]) {
+     available[i]=false;vertices[i].xyz[0]^=1;
+     assert(lookup.get(tri.data(),tri.size(),vertices,available,true));
+     vertices[i].xyz[0]^=1;available[i]=true;break;
+   }
    unsigned v=tri[0].a;available[v]=false;assert(!lookup.get(tri.data(),tri.size(),vertices,available,true));available[v]=true;
    auto original=vertices[v];vertices[v].xyz[0]^=1;assert(!lookup.get(tri.data(),tri.size(),vertices,available,true));vertices[v]=original;
    vertices[v].uv[0]^=1;assert(!lookup.get(tri.data(),tri.size(),vertices,available,true));vertices[v]=original;

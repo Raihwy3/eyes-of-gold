@@ -1,0 +1,35 @@
+Eyes of Gold | Phase 3.1 | In-game ADPCM
+
+ADPCM is automatic. The launcher checks native-audio.dsp and builds or
+repairs it using the authenticated native-cart.bin when needed. The bank
+is private and must stay out of public release archives. Legacy audio_mixer
+and cpu-audio.flag no longer affect startup.
+
+ADPCM requests bundled OpenDSP first. The producer uses 23 direct channels
+for effects and instruments and keeps channel 0 for software audio. Each
+direct voice has independent stereo dry and auxiliary gains. OpenDSP bus 0
+provides reverb, including changes to an already playing note. This reverb
+can sound different from the original CPU effect. Unrecognized waves, raw
+audio, invalid initial pitch and overflow use software mixing.
+
+If OpenDSP fails, the backend tries original NDSP. Without DSP reverb,
+voices starting wet use software and a dry voice already playing directly
+cannot acquire a new CPU send. A missing bank uses the main bus.
+Only the NDSP firmware fallback needs a system DSP dump.
+
+Controls follow the playing main bus at 64-sample resolution. An idle
+channel can recover an unheard attack from the preceding interval, including
+the end of the preceding buffer. Longer gaps can still lose short events.
+The direct audio log includes a recovered counter.
+
+With direct audio and DSP reverb active, Old 3DS and 2DS request render
+core 1 and run the producer on core 0. The renderer requests an 89% or
+50% CPU allowance and falls back to core 0 if less than 50% is reported
+or thread creation fails. New models retain render core 2 and audio core 0.
+Check worker and audio output logs to see what the launcher granted.
+
+Hardware checks
+Place an empty debug-log.flag in 3ds/eyes-of-gold-native-game. Confirm the
+audio output log shows OpenDSP and 23 direct voices. Check sustained notes,
+gunfire, a weapon switch, a music transition, pause and return to the menu.
+Remove the flag when done. Existing settings and saves can stay in place.

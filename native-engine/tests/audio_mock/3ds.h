@@ -9,7 +9,10 @@ typedef uint32_t u32;typedef int32_t Result;typedef int LightLock;
 #define NDSP_FORMAT_STEREO_PCM16 10
 #define NDSP_INTERP_LINEAR 1
 enum {NDSP_WBUF_FREE,NDSP_WBUF_QUEUED,NDSP_WBUF_PLAYING,NDSP_WBUF_DONE};
-typedef struct ndspWaveBuf {const void *data_vaddr;uint32_t nsamples;unsigned char status;} ndspWaveBuf;
+#define NDSP_FORMAT_MONO_ADPCM 4
+typedef struct {uint16_t index;int16_t history0,history1;} ndspAdpcmData;
+void ndspChnSetAdpcmCoefs(int,uint16_t *);
+typedef struct ndspWaveBuf {ndspAdpcmData *adpcm_data;bool looping;const void *data_vaddr;uint32_t nsamples;unsigned char status;} ndspWaveBuf;
 void LightLock_Init(LightLock *);void LightLock_Lock(LightLock *);void LightLock_Unlock(LightLock *);int LightLock_TryLock(LightLock *);
 _Noreturn void threadExit(int);void svcSleepThread(int64_t);
 void ndspUseComponent(const void *,uint32_t,uint16_t,uint16_t);void ndspAuxSetVolume(int,float);

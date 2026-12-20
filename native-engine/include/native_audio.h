@@ -1,7 +1,7 @@
 #ifndef NATIVE_AUDIO_H
 #define NATIVE_AUDIO_H
 #include <stdint.h>
-void native_audio_configure(const char *directory,int mixer);
+void native_audio_configure(const char *directory);
 int native_audio_init(void);
 int native_audio_ready(void);
 int native_audio_shutdown(void);

@@ -45,20 +45,54 @@ def apply(text):
     helper='''
 #include "native_room_packets_runtime.h"
 static NativeRoomPackets native_room_programs;
+static PicaRoomProgram native_loaded_programs;
+extern "C" void native_compile_room_program(const void *base,unsigned bytes,const void *vertices,unsigned count) {
+    static const bool enabled=getenv("EOG_DISABLE_ROOM_PACKETS")==nullptr;
+    if(enabled && native_room_vbo_enabled() && native_setting_gpu_rooms && native_setting_gpu_rooms())
+        native_room_vbo.compile((const Vtx *)vertices,count);
+    if(enabled)native_loaded_programs.compile((const Gfx *)base,bytes,native_room_packets,native_room_packet_count);
+}
 '''
     assert text.count(needle)==1;text=text.replace(needle,helper+needle)
     a=text.index('    NativeSceneryBatches::Word words[NativeSceneryBatches::max_commands];',text.index(needle))
     b=text.index('    // Validate before touching RSP cache entries.',a)
     original=text[a:b]
-    original=original.replace('    const auto &entry=native_scenery_batches.get(words,count,(uint8_t)G_TRI1,(uint8_t)G_TRI4);','    selected=&native_scenery_batches.get(words,count,(uint8_t)G_TRI1,(uint8_t)G_TRI4);')
+    limit='while(count<NativeSceneryBatches::max_commands)'
+    assert original.count(limit)==1
+    original=original.replace(limit,'''unsigned limit=NativeSceneryBatches::max_commands;
+    const auto &scope=native_room_programs.current;
+    uintptr_t offset=uintptr_t(cmd)-uintptr_t(scope.base);
+    if(scope.base && offset<scope.bytes)
+        limit=std::min(limit,unsigned((scope.bytes-offset)/sizeof(Gfx)));
+    while(count<limit)''')
+    original=original.replace('    const auto &entry=native_scenery_batches.get(words,count,(uint8_t)G_TRI1,(uint8_t)G_TRI4);','    selected=&native_scenery_batches.get(words,count,(uint8_t)G_TRI1,(uint8_t)G_TRI4,&vertex_mask);')
     text=text[:a]+'''    unsigned count=0;
+    uint32_t vertex_mask=0;
     const NativeSceneryBatches::Entry *selected=nullptr;
     static const bool native_packets_enabled=getenv("EOG_DISABLE_ROOM_PACKETS")==nullptr;
-    if(native_scenery_kind==1 && native_packets_enabled)selected=native_room_programs.get(cmd,count);
+    if((native_scenery_kind==1 || native_scenery_kind==7) && native_packets_enabled)selected=native_room_programs.get(cmd,count,&vertex_mask);
     if(!selected) {
 '''+original.replace('unsigned count=0;','')+'''    }
     const auto &entry=*selected;
 '''+text[b:]
+    needle='        if(opcode==(uint8_t)G_TRI1 || opcode==(uint8_t)G_TRI4) {'
+    assert text.count(needle)==1
+    text=text.replace(needle,'''        if(opcode==G_VTX && (native_scenery_kind==1 || native_scenery_kind==7) && native_room_programs.current.generation && !tri_dbg()) {
+            static const bool direct_rooms=getenv("EOG_DISABLE_ROOM_PACKETS")==nullptr;
+            const auto &scope=native_room_programs.current;
+            uintptr_t offset=uintptr_t(cmd)-uintptr_t(scope.base);
+            if(direct_rooms && scope.base && offset<scope.bytes && offset%sizeof(Gfx)==0) {
+                static_assert(sizeof(Vtx)==16 && G_VTX==4);
+                unsigned left=(scope.bytes-offset)/sizeof(Gfx);
+                unsigned taken=PicaRoomProgram::execute(cmd,left,
+                    [](const Gfx &g,unsigned n,unsigned dest) {
+                        native_invalidate_packed_vertices();
+                        gfx_sp_vertex(n,dest,(const Vtx*)seg_addr(g.words.w1));
+                    },[&](unsigned at) {return native_run_scenery_batch(cmd+at);});
+                if(taken){cmd+=taken;continue;}
+            }
+        }
+'''+needle)
     needle='            case NATIVE_SCENERY_COMMAND:'
     assert text.count(needle)==1
     text=text.replace(needle,'''            case NATIVE_ROOM_PACKET_COMMAND:
@@ -66,8 +100,8 @@ static NativeRoomPackets native_room_programs;
                 break;
 '''+needle)
     needle='    gfx_rapi->start_frame();';assert text.count(needle)==1
-    text=text.replace(needle,needle+'\n    native_room_programs.begin_frame();')
+    text=text.replace(needle,needle+'\n    native_room_programs.program=&native_loaded_programs;native_room_programs.begin_frame();')
     needle='    const uint64_t perf_t1 = perf_t0 ? gfx_perf_now_ns() : 0;'
-    text=text.replace(needle,'''    if(native_rsp_profile::enabled)sysLogPrintf(LOG_NOTE,"Room packets: direct=%u bound=%u fallback=%u bytes=%u",native_room_programs.hits,native_room_programs.binds,native_room_programs.misses,(unsigned)sizeof native_room_programs);
+    text=text.replace(needle,'''    if(native_rsp_profile::enabled)sysLogPrintf(LOG_NOTE,"Room packets: direct=%u bound=%u precompiled=%u fallback=%u bytes=%u",native_room_programs.hits,native_room_programs.binds,native_room_programs.compiled,native_room_programs.misses,(unsigned)sizeof native_room_programs);
 '''+needle)
     return text

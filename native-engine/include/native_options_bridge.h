@@ -5,6 +5,8 @@ extern void native_motion_calibrate(void) __attribute__((weak));
 extern int native_motion_calibration_status(void) __attribute__((weak));
 extern int native_motion_calibration_progress(void) __attribute__((weak));
 int native_menu_option_value(int row) {
+    if(row==67)return native_setting_wide_mode();
+    if(row==66)return native_setting_gpu_rooms();
     if(row==64 || row==65)return native_setting_stick_deadzone(row-64);
     if(row==63)return native_setting_swap_sticks();
     if(row==54)return native_setting_custom_sticks();
@@ -39,7 +41,6 @@ int native_menu_option_value(int row) {
     if(row==27)return native_setting_guard_visibility();
     if(row==28){int hz=native_setting_guard_ai_hz();return hz==5?2:hz==15?1:0;}
     if(row==26)return native_setting_unlock_all();
-    if(row==25)return native_setting_audio_mixer();
     if(row==0){int s=native_setting_style();if(s<0)s=g_CurrentPlayer?g_CurrentPlayer->cur_player_control_type_0:0;return s>=8?s-4:s<4?s:0;}
     if(row==1 || row==2){int v=native_setting_volume(row==2);if(v<0)v=row==1?get_mTrack2Vol():call_sndGetSfxSlotFirstNaturalVolume();return (v*100+16383)/32767;}
     if(row>=3 && row<=10){int v=native_setting_game(row-3);return v>=0?v:game_options_entries[row-3].current_value;}
@@ -58,6 +59,8 @@ int native_menu_option_value(int row) {
 }
 void native_menu_option_change(int row,int direction) {
     if(row<0 || row>=NATIVE_MENU_OPTIONS_COUNT)return;
+    if(row==67){native_setting_set_wide_mode(!native_setting_wide_mode());return;}
+    if(row==66){native_setting_set_gpu_rooms(!native_setting_gpu_rooms());return;}
     if(row==64 || row==65){int v=native_setting_stick_deadzone(row-64)+direction;if(v<0)v=0;if(v>30)v=30;native_setting_set_stick_deadzone(row-64,v);return;}
     if(row==63){native_setting_set_swap_sticks(!native_setting_swap_sticks());return;}
     if(row==54){native_setting_set_custom_sticks((native_setting_custom_sticks()+direction+4)%4);return;}
@@ -92,7 +95,6 @@ void native_menu_option_change(int row,int direction) {
     if(row==27){native_setting_set_guard_visibility(!native_setting_guard_visibility());return;}
     if(row==28){static const int rates[]={30,15,5};native_setting_set_guard_ai_hz(rates[(native_menu_option_value(row)+direction+3)%3]);return;}
     if(row==26){native_setting_set_unlock_all(!native_setting_unlock_all());return;}
-    if(row==25){native_setting_set_audio_mixer((native_setting_audio_mixer()+direction+4)%4);return;}
     int value=native_menu_option_value(row);
     if(row==1 || row==2){value+=direction*5;if(value<0)value=0;if(value>100)value=100;int volume=(value*32767+50)/100;native_setting_set_volume(row==2,volume);if(row==1)set_mTrack2Vol(volume);else sndApplyVolumeAllSfxSlot(volume);return;}
     int count=row==22?5:row>=23?4:row==20?5:row==21?2:row==0?8:row==9 || row==10?3:row==11?7:row==12?7:row==15?40:row==16?7:row>=17?3:2;
@@ -116,7 +118,7 @@ void native_menu_option_change(int row,int direction) {
 }
 const char *native_menu_option_label(int row) {
     if(row==NATIVE_MENU_GYRO_ENTRY)return "Gyro\n";
-    static const char *const labels[]={0,"Music volume\n","Effects volume\n",0,0,0,0,0,0,0,"Aspect ratio\n","Crosshair colour\n","Watch colour\n","Supersampling\n","FPS limit\n","Look horizontal\n","Image filter\n","Vignette\n","Bloom\n","Film grain\n","Watch skin\n","Glass detail\n","LOD strength\n","View distance\n","Vignette when\n","Mixer (restart)\n","Unlock everything\n","Guard LOS (exp)\n","Guard AI rate\n","Gyro look\n","Gyro sensitivity\n","Touch sensitivity\n","Flick stick (exp)\n","Gyro space\n","Local turn axis\n","Calibrate gyro\n","Aim lock\n","Stamina sway\n","Steady scope\n","Aim movement\n","3D strength\n","Gyro filter\n","Look vertical\n","Always crosshair\n","Auto convergence\n","Convergence\n","Pop-out limit\n","HUD depth\n","Crosshair depth\n","Ghost contrast\n","Black floor\n","Crosshair style\n","Crosshair opacity\n","Console watch time\n","1.7 Sticks\n","1.7 Fire\n","1.7 Aim\n","1.7 Action\n","1.7 Weapon\n","1.7 Reload\n","1.7 Crouch\n","1.7 Digital aim\n","1.7 Digital move\n","Swap aim stick\n","Circle Pad deadzone\n","C-stick deadzone\n"};
+    static const char *const labels[]={0,"Music volume\n","Effects volume\n",0,0,0,0,0,0,0,"Aspect ratio\n","Crosshair colour\n","Watch colour\n","Supersampling\n","FPS limit\n","Look horizontal\n","Image filter\n","Vignette\n","Bloom\n","Film grain\n","Watch skin\n","Glass detail\n","LOD strength\n","View distance\n","Vignette when\n","" /* retired mixer slot, keep later option IDs stable */,"Unlock everything\n","Guard LOS (exp)\n","Guard AI rate\n","Gyro look\n","Gyro sensitivity\n","Touch sensitivity\n","Flick stick (exp)\n","Gyro space\n","Local turn axis\n","Calibrate gyro\n","Aim lock\n","Stamina sway\n","Steady scope\n","Aim movement\n","3D strength\n","Gyro filter\n","Look vertical\n","Always crosshair\n","Auto convergence\n","Convergence\n","Pop-out limit\n","HUD depth\n","Crosshair depth\n","Ghost contrast\n","Black floor\n","Crosshair style\n","Crosshair opacity\n","Console watch time\n","1.7 Sticks\n","1.7 Fire\n","1.7 Aim\n","1.7 Action\n","1.7 Weapon\n","1.7 Reload\n","1.7 Crouch\n","1.7 Digital aim\n","1.7 Digital move\n","Swap aim stick\n","Circle Pad deadzone\n","C-stick deadzone\n","GPU rooms\n","Wide 800x240\n"};
     if(row==0)return (const char *)langGet(getStringID(LOPTIONS,OPTION_STR_32_CONTROLSTYLE_LF));
     if(row>=3 && row<=9)return (const char *)langGet(game_options_entries[row-3].text[0]);
     return row>=0 && row<NATIVE_MENU_OPTIONS_COUNT?labels[row]:"\n";
@@ -124,6 +126,8 @@ const char *native_menu_option_label(int row) {
 const char *native_menu_option_text(int row,char *buffer,unsigned size) {
     if(row==NATIVE_MENU_GYRO_ENTRY)return "";
     if(row<0 || row>=NATIVE_MENU_OPTIONS_COUNT)return "\n";
+    if(row==67)return native_setting_wide_mode()?"On\n":"Off\n";
+    if(row==66)return native_setting_gpu_rooms()?"On\n":"Off\n";
     if(row==64 || row==65){snprintf(buffer,size,"%d%%\n",native_setting_stick_deadzone(row-64));return buffer;}
     if(row==63)return native_setting_swap_sticks()?"On\n":"Off\n";
     if(row==54){static const char *const sticks[]={"Pad+C\n","Southpaw\n","Pad Move\n","Pad Look\n"};return sticks[native_setting_custom_sticks()];}
@@ -159,7 +163,6 @@ const char *native_menu_option_text(int row,char *buffer,unsigned size) {
     if(row==27)return native_setting_guard_visibility()?"On\n":"Off\n";
     if(row==28){snprintf(buffer,size,"%d Hz\n",native_setting_guard_ai_hz());return buffer;}
     if(row==26)return native_setting_unlock_all()?"On\n":"Off\n";
-    if(row==25){static const char *const modes[]={"CPU\n","NDSP\n","OpenDSP\n","OpenDSP FX\n"};return modes[native_setting_audio_mixer()];}
     int value=native_menu_option_value(row);
     if(row==0)return value<4?(const char *)langGet(game_control_styles[value*10]):styles[value-4];
     if(row==24){static const char *const modes[]={"Always\n","Crouch\n","Zoom\n","Crouch/Zoom\n"};return modes[value];}

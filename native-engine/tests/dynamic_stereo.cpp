@@ -2,6 +2,9 @@
 #include "native_stereo_options.h"
 #include "rt64_stereo_reference.h"
 #include "native_weapon_stereo.h"
+#include "native_cull.h"
+#include "native_gpu_bounds.h"
+#include "native_cpu_room_bounds.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -111,5 +114,36 @@ int main(){
  puts("PASS configurable convergence/pop-out against RT64, unchanged default HUD plane and independent ghost affine reference");
  assert(disparity(0,600,1)==separation && disparity(600,600,1)==0);
  puts("PASS adaptive stereo: scaled perspective/depth-range inversion, D24S8, tiled native/AA/filter targets, full 1500-sample grid, reference-equivalent convergence, recent-median cuts, 13x5x5 aim strip, sky hold, edge/outlier rejection, matching reticle/world eye signs");
+ {
+  // Grazing-angle wall corner test: back-facing from center eye, front-facing from one stereo eye.
+  const float s=separation,conv=600.f,m=s*conv; // m = 18
+  // Vertical wall quad triangle receding in depth: a=(10, 0, w=50), b=(10.2, 0, w=200), c=(10, 20, w=50).
+  // Center-eye x/w: a=0.2, b=0.051, c=0.2 -> dy1=0, dy2=0.4, dx1=0.149 -> cross = 0.149*0.4 > 0 (back-facing in G_CULL_BACK).
+  // Left/right eye shifts x by ±(m - s*w): at w=50 shift=±16.5 (+0.33 NDC), at w=200 shift=±12 (+0.06 NDC),
+  // so dx1 shifts by ±0.27 -> flips sign to negative (front-facing) in one eye!
+  float ax=10.f,ay=0.f,aw=50.f,bx=10.2f,by=0.f,bw=200.f,cx=10.f,cy=20.f,cw=50.f;
+  assert(native_triangle_stereo_culled(2,ax,ay,aw,bx,by,bw,cx,cy,cw,0.f)); // culled in mono
+  assert(!native_triangle_stereo_culled(2,ax,ay,aw,bx,by,bw,cx,cy,cw,m)); // kept in stereo for per-eye GPU cull
+  // Confirm one eye actually sees it front-facing after the shader's shift.
+  float left_cross=native_triangle_facing(ax-(m-s*aw),ay,aw,bx-(m-s*bw),by,bw,cx-(m-s*cw),cy,cw);
+  float right_cross=native_triangle_facing(ax+(m-s*aw),ay,aw,bx+(m-s*bw),by,bw,cx+(m-s*cw),cy,cw);
+  assert((left_cross<0.f)!=(right_cross<0.f));
+  // Steeply back-facing wall where BOTH eyes see the back must still be culled on CPU.
+  assert(native_triangle_stereo_culled(2,ax+40.f,ay,aw,bx,by,bw,cx+40.f,cy,cw,m));
+  // Horizontal frustum bound keeps near wall outside [-w, w] that shifts onto screen in one eye.
+  assert(native_stereo_x_bound(100.f,0.f,0.f)==100.f);
+  assert(native_stereo_x_bound(100.f,s,m)>118.f);
+  float rows[4][4]={{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,100}};
+  float lo[3]={105.f,-10.f,0.f},hi[3]={115.f,10.f,10.f};
+  assert(native_gpu_bounds_outside(rows,lo,hi,0.f,0.f)==1);
+  assert(native_gpu_bounds_outside(rows,lo,hi,s,m)==0);
+  float far_lo[3]={200.f,-10.f,0.f},far_hi[3]={210.f,10.f,10.f};
+  assert(native_gpu_bounds_outside(rows,far_lo,far_hi,s,m)==1);
+  float mp[4][4]={{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,100}};
+  assert(native_cpu_room_outside(mp,lo,hi,true,0,1,1,0,0.f,0.f));
+  assert(!native_cpu_room_outside(mp,lo,hi,true,0,1,1,0,s,m));
+  assert(native_cpu_room_outside(mp,far_lo,far_hi,true,0,1,1,0,s,m));
+  puts("PASS stereo culling: per-eye grazing backface reach and horizontal frustum/AABB slack");
+ }
  printf("PASS %u projection/depth round trips\n",cases);
 }

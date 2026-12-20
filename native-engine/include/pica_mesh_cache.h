@@ -8,6 +8,7 @@
 #include "pica_inputs.h"
 #include "pica_fog.h"
 #include "pica_texcoord.h"
+#include "pica_deferred_frame.h"
 /* Content-validated model-space buffers, not pointers into stage allocations.
  * FrameBegin must wait for the preceding frame before begin_frame(). Never
  * overwrite/evict a buffer already submitted in the current frame. */
@@ -38,7 +39,8 @@ private:
     }
     return -1;
   }
-  Entry entries[capacity];size_t live=0;unsigned current_frame=1,builds=0;
+  Entry entries[capacity];size_t live=0;unsigned current_frame=1,flight_frames=1,builds=0;
+  bool busy(unsigned f)const{return pica_frame_in_flight(current_frame,f,flight_frames);}
   void release(Entry &e) {
     if(e.gpu) {
       unsigned first=(e.gpu-pool)/page_vertices,n=(e.key.count+page_vertices-1)/page_vertices;
@@ -78,9 +80,10 @@ private:
   }
 public:
   unsigned hits=0,misses=0,converted=0,reused=0,blocked=0;
-  void begin_frame() {
+  void begin_frame(unsigned in_flight_frames=1) {
     // Serial is independent of the renderer's wrapping frame counter.
-    if(++current_frame==0){for(auto &e:entries)e.frame=0;current_frame=1;}
+    flight_frames=in_flight_frames?in_flight_frames:1u;
+    if(++current_frame<flight_frames){for(auto &e:entries)e.frame=0;current_frame=flight_frames;}
     hits=misses=converted=reused=blocked=builds=0;
   }
   Entry *find(const Key &key,const float *data,uint32_t &h) {
@@ -88,18 +91,18 @@ public:
     for(unsigned n=0;n<ways;n++) {
       auto &e=entries[base+n];
       if(!e.valid || e.hash!=h || !same(e.key,key) || !equal(e,data,false))continue;
-      if(e.frame==current_frame && !equal(e,data,true)){blocked++;break;}
+      if(busy(e.frame) && !equal(e,data,true)){blocked++;break;}
       if(key.fog!=~0u || key.lod!=~0u) {
         for(unsigned i=0;i<key.count;i++)if(key.fog!=~0u && !std::isfinite(data[i*key.stride+key.fog+3])){misses++;return nullptr;}
-        if(e.frame!=current_frame) {
+        if(!busy(e.frame)) {
           for(unsigned i=0;i<key.count;i++) {
             if(key.fog!=~0u) {
               float factor=data[i*key.stride+key.fog+3];
-              e.gpu[i].uv[2][1]=pica_lookup_t(pica_ramp_coordinate(factor));
+              e.gpu[i].uv2[1]=s16_uv2(pica_lookup_t(pica_ramp_coordinate(factor)));
               e.source[i*key.stride+key.fog+3]=factor;
             }
             if(key.lod!=~0u) {
-              e.gpu[i].uv[2][0]=pica_ramp_coordinate(data[i*key.stride+key.lod]);
+              e.gpu[i].uv2[0]=s16_uv2(pica_ramp_coordinate(data[i*key.stride+key.lod]));
               for(unsigned j=0;j<3u+key.lod_alpha;j++)e.source[i*key.stride+key.lod+j]=data[i*key.stride+key.lod+j];
             }
           }
@@ -122,7 +125,7 @@ public:
     for(unsigned n=0;n<ways;n++) {
       auto &e=entries[base+n];
       if(!e.valid){slot=&e;break;}
-      if(e.frame!=current_frame && (!slot || e.frame<slot->frame))slot=&e;
+      if(!busy(e.frame) && (!slot || e.frame<slot->frame))slot=&e;
     }
     if(!slot)return nullptr;
     // Recycling only previous-frame entries is safe after blocking FrameBegin.
@@ -130,7 +133,7 @@ public:
     int first=free_run(needed);
     while(live+bytes>source_budget || first<0) {
       Entry *old=nullptr;
-      for(auto &e:entries)if(&e!=slot && e.valid && e.frame!=current_frame && (!old || e.frame<old->frame))old=&e;
+      for(auto &e:entries)if(&e!=slot && e.valid && !busy(e.frame) && (!old || e.frame<old->frame))old=&e;
       if(!old)return nullptr;
       release(*old);first=free_run(needed);
     }

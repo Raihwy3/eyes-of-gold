@@ -8,7 +8,12 @@ static void watch_end_output() {
   if(native_bottom_gpu_release)native_bottom_gpu_release();
 }
 extern "C" void native_pica_set_watch(int enabled) {
-  flush_draw();watch_scope=enabled!=0;
+  flush_draw();
+#ifdef __3DS__
+  if(enabled && deferred_recording)exit_deferred_to_sync();
+  else if(enabled && stereo_replay_active)finish_stereo_replay();
+#endif
+  watch_scope=enabled!=0;
   if(watch_scope)mirror_page=native_watch_mirror_page?native_watch_mirror_page():-1;
   if(watch_scope && watch_target && !watch_seen) {
     watch_seen=true;

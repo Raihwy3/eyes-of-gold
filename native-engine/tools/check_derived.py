@@ -9,7 +9,7 @@ def compile_objects(sanitize=False,original=False):
     common=['-O2','-g','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-I'+str(build.TARGET/'include'),'-I'+str(build.BUILD/'include')]
     if sanitize:common+=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
     objs=[]
-    for name,compiler,flags in [('native_derived.cpp','g++',['-std=c++20']),('native_convert.c','gcc',['-std=c11'])]:
+    for name,compiler,flags in [('native_derived.cpp','g++',['-std=c++20']),('native_convert.c','gcc',['-std=c11']),('native_dsp_adpcm.c','gcc',['-std=c11'])]:
         obj=out/(name+'.o');subprocess.run([compiler,*common,*flags,'-c',build.TARGET/'src'/name,'-o',obj],check=True);objs.append(obj)
     shim=out/'inflate.o';flags=['-DCONVERT_NO_MAIN']+(['-DCONVERT_ORIGINAL_INFLATE'] if original else [])
     subprocess.run(['gcc',*common,'-std=c11',*flags,'-c',build.TARGET/'tests/native_convert_host.c','-o',shim],check=True)

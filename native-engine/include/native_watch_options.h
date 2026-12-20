@@ -18,7 +18,7 @@ static int native_watch_crosshair,native_watch_deadzones,native_watch_gyro;
 static int native_watch_motion,native_watch_accessibility,native_watch_stereo;
 static int native_watch_advanced,native_watch_audio,native_watch_experimental,native_watch_wait_neutral,native_watch_editing;
 static struct NativeMenuState native_watch_nav;
-static int native_watch_option_count(void){return native_watch_gyro?7:native_watch_deadzones?3:native_watch_crosshair?5:native_watch_stereo?9:native_watch_accessibility?5:native_watch_motion?9:native_watch_experimental?4:native_watch_audio?4:native_watch_advanced?17:11;}
+static int native_watch_option_count(void){return native_watch_gyro?7:native_watch_deadzones?3:native_watch_crosshair?5:native_watch_stereo?9:native_watch_accessibility?5:native_watch_motion?9:native_watch_experimental?4:native_watch_audio?3:native_watch_advanced?17:11;}
 static int native_watch_option_y(int index) {return NATIVE_WATCH_OPTION_Y+index*(native_watch_advanced && !native_watch_motion && !native_watch_stereo && !native_watch_crosshair?NATIVE_WATCH_OPTION_PITCH:native_watch_motion?9:16);}
 static int native_watch_option_tag(int index) {
     if(native_watch_gyro){static const int rows[]={29,30,33,34,41,35,NATIVE_WATCH_BACK};return rows[index];}
@@ -28,7 +28,7 @@ static int native_watch_option_tag(int index) {
     if(native_watch_accessibility){static const int rows[]={36,37,38,43,NATIVE_WATCH_BACK};return rows[index];}
     if(native_watch_motion){static const int rows[]={15,42,31,NATIVE_WATCH_GYRO,32,39,63,NATIVE_WATCH_DEADZONES,NATIVE_WATCH_BACK};return rows[index];}
     if(native_watch_experimental){static const int rows[]={27,28,53,NATIVE_WATCH_BACK};return rows[index];}
-    if(native_watch_audio){static const int rows[]={1,2,25,NATIVE_WATCH_BACK};return rows[index];}
+    if(native_watch_audio){static const int rows[]={1,2,NATIVE_WATCH_BACK};return rows[index];}
     if(!native_watch_advanced)return index<7?index+3:index==7?NATIVE_WATCH_AUDIO:index==8?NATIVE_WATCH_ADVANCED:index==9?NATIVE_WATCH_MOTION:NATIVE_WATCH_ACCESSIBILITY;
     static const int rows[]={14,10,13,22,23,21,16,17,24,18,19,12,20,NATIVE_WATCH_CROSSHAIR,NATIVE_WATCH_STEREO,NATIVE_WATCH_EXPERIMENTAL,NATIVE_WATCH_BACK};return rows[index];
 }

@@ -63,19 +63,17 @@ static void native_gpu_resolve(unsigned index) {
       '    for(size_t i=dest_index;i<MAX_VERTICES && i<dest_index+n_vertices;i++){native_pending_background[i].pending=false;native_gpu_vertices[i].valid=native_gpu_vertices[i].deferred=false;}')
     needle='static unsigned native_run_scenery_batch(Gfx *cmd) {'
     helper='''// Return 0 for unknown/mixed matrices, 1 visible/intersecting, 2 outside.
-static unsigned native_gpu_batch_visibility(const NativeMeshLod::Triangle *triangles,unsigned count) {
-    if(!count || !native_gpu_world_available())return 0;
-    unsigned tag=native_gpu_vertices[triangles[0].a].matrix_tag;
-    float lo[3]={1.e30f,1.e30f,1.e30f},hi[3]={-1.e30f,-1.e30f,-1.e30f};bool seen[MAX_VERTICES]={};
-    for(unsigned i=0;i<count;i++)for(unsigned index:{unsigned(triangles[i].a),unsigned(triangles[i].b),unsigned(triangles[i].c)}) {
-        const auto &v=native_gpu_vertices[index];if(!v.valid || v.matrix_tag!=tag)return 0;
-        if(!seen[index]) {
-            seen[index]=true;
-            for(unsigned axis=0;axis<3;axis++){lo[axis]=std::min(lo[axis],v.xyz[axis]);hi[axis]=std::max(hi[axis],v.xyz[axis]);}
-        }
+static unsigned native_gpu_batch_visibility(uint32_t mask) {
+    if(!mask || !native_gpu_world_available())return 0;
+    unsigned tag=native_gpu_vertices[__builtin_ctz(mask)].matrix_tag;
+    float lo[3]={1.e30f,1.e30f,1.e30f},hi[3]={-1.e30f,-1.e30f,-1.e30f};
+    for(;mask;mask&=mask-1) {
+        const auto &v=native_gpu_vertices[__builtin_ctz(mask)];
+        if(!v.valid || v.matrix_tag!=tag)return 0;
+        for(unsigned axis=0;axis<3;axis++){lo[axis]=std::min(lo[axis],v.xyz[axis]);hi[axis]=std::max(hi[axis],v.xyz[axis]);}
     }
     if(native_rsp_profile::enabled)native_gpu_bounds_tested++;
-    if(native_gpu_bounds_outside(native_gpu_matrices[tag],lo,hi)) {
+    if(native_gpu_bounds_outside(native_gpu_matrices[tag],lo,hi,native_stereo_cull_s,native_stereo_cull_m)) {
         if(native_rsp_profile::enabled)native_gpu_bounds_rejected++;
         return 2;
     }
@@ -83,26 +81,10 @@ static unsigned native_gpu_batch_visibility(const NativeMeshLod::Triangle *trian
 }
 '''
     replace(needle,helper+needle)
-    replace('    unsigned tier=0;\n    static const bool native_disable_mesh_lod=', '''    if(native_gpu_batch_visibility(entry.triangles,entry.count)==2)return count;
-    for(unsigned i=0;i<entry.count;i++) {
-        const auto &t=entry.triangles[i];native_bg_finalize(t.a);native_bg_finalize(t.b);native_bg_finalize(t.c);
-    }
+    replace('    unsigned tier=0;\n    static const bool native_disable_mesh_lod=', '''    if(native_gpu_batch_visibility(vertex_mask)==2)return count;
+    for(uint32_t bits=vertex_mask;bits;bits&=bits-1)native_bg_finalize(__builtin_ctz(bits));
     unsigned tier=0;
     static const bool native_disable_mesh_lod=''')
-    replace('    float bounds_lo[3]={1.e30f,1.e30f,1.e30f},bounds_hi[3]={-1.e30f,-1.e30f,-1.e30f};\n    bool bounds_seen[MAX_VERTICES]={};','')
-    replace('''                if(!bounds_seen[index]) {
-                    bounds_seen[index]=true;
-                    for(unsigned axis=0;axis<3;axis++) {
-                        bounds_lo[axis]=std::min(bounds_lo[axis],v.xyz[axis]);
-                        bounds_hi[axis]=std::max(bounds_hi[axis],v.xyz[axis]);
-                    }
-                }''','')
-    replace('''        if(native_rsp_profile::enabled)native_gpu_bounds_tested++;
-        if(native_gpu_bounds_outside(world.rows,bounds_lo,bounds_hi)) {
-            if(native_rsp_profile::enabled)native_gpu_bounds_rejected++;
-            return count;
-        }
-        native_prepare_triangles(false);''','        native_prepare_triangles(false);')
     replace('    memset(native_gpu_vertices,0,sizeof native_gpu_vertices);','''    memset(native_gpu_vertices,0,sizeof native_gpu_vertices);
     memset(native_pending_background,0,sizeof native_pending_background);native_bg_deferred=native_bg_resolved=0;''')
     needle='    const uint64_t perf_t1 = perf_t0 ? gfx_perf_now_ns() : 0;'

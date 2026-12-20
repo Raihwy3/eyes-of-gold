@@ -74,12 +74,14 @@ bool C3D_FrameDrawOn(C3D_RenderTarget *target){driver.target=(uintptr_t)target;r
 void C3D_SetBufInfo(C3D_BufInfo *info){
 #ifndef BACKEND_REFERENCE
  if(auto it=driver_buffers.find(info);it!=driver_buffers.end()){driver_vertices=const_cast<void *>(it->second);return;}
- driver_vertices=info==&watch_buffer?watch_vertices:info==&sharp_buffer?sharp_vertices:vertices;
+ driver_vertices=info==&watch_buffer?(void *)watch_vertices:info==&sharp_buffer?(void *)sharp_vertices:info==&world_buffer?(void *)world_vertices:(void *)vertices;
 #else
  (void)info;
 #endif
 }
 #ifndef BACKEND_REFERENCE
+static C3D_AttrInfo *driver_attr_info;
+void C3D_SetAttrInfo(C3D_AttrInfo *info){driver_attr_info=info;}
 void BufInfo_Init(C3D_BufInfo *b){*b={};}
 int BufInfo_Add(C3D_BufInfo *b,const void *p,ptrdiff_t,int,u64){driver_buffers[b]=p;return b->bufCount++;}
 static C3D_RenderTarget *outputs[3];
@@ -87,7 +89,7 @@ static int fail_create,live_targets,live_sharp_textures;
 static int test_vignette_mode;static unsigned test_render_state;
 int native_setting_vignette_mode(void){return test_vignette_mode;}
 unsigned native_setting_render_state(void){return test_render_state;}
-static int test_sharpness,test_vignette,test_bloom,test_grain,test_aa=1;
+static int test_sharpness,test_vignette,test_bloom,test_grain,test_aa=1,test_fast_color=0;
 int native_setting_grain(void){return test_grain;}
 void native_setting_set_grain(int v){test_grain=v;}
 int native_setting_vignette(void){return test_vignette;}
@@ -110,6 +112,11 @@ void C3D_BlendingColor(u32 colour){ghost_blend_colour=colour;}
 
 int native_setting_aa(void){return test_aa;}
 void native_setting_set_aa(int value){test_aa=value;}
+static int test_wide_mode=0;
+int native_setting_wide_mode(void){return test_wide_mode;}
+void native_setting_set_wide_mode(int value){test_wide_mode=value;}
+int native_setting_fast_color(void){return test_fast_color;}
+void native_setting_set_fast_color(int value){test_fast_color=value;}
 int native_setting_sharpness(void){return test_sharpness;}
 void native_setting_set_sharpness(int value){test_sharpness=value;}
 C3D_RenderTarget *C3D_RenderTargetCreate(int w,int h,GPU_COLORBUF f,C3D_DEPTHTYPE) {
@@ -127,7 +134,7 @@ void C3D_TexGenerateMipmap(C3D_Tex *t,GPU_TEXFACE){assert(t->data && t->maxLevel
 void C3D_TexFlush(C3D_Tex *){}
 void C3D_TexDelete(C3D_Tex *t){free(t->data);t->data=nullptr;live_sharp_textures--;}
 C3D_RenderTarget *C3D_RenderTargetCreateFromTex(C3D_Tex *t,GPU_TEXFACE,int,C3D_DEPTHTYPE depth) {
- auto *rt=C3D_RenderTargetCreate(t->width,t->height,GPU_RB_RGBA8,depth);if(rt)rt->frameBuf.colorBuf=t->data;return rt;
+ auto *rt=C3D_RenderTargetCreate(t->width,t->height,(GPU_COLORBUF)t->fmt,depth);if(rt)rt->frameBuf.colorBuf=t->data;return rt;
 }
 void C3D_RenderTargetSetOutput(C3D_RenderTarget *t,gfxScreen_t screen,gfx3dSide_t side,u32 flags){
  unsigned id=screen==GFX_BOTTOM?2:side==GFX_RIGHT?1:0;
@@ -141,25 +148,54 @@ void C3D_FrameBufClear(C3D_FrameBuf *,C3D_ClearBits,u32,u32){watch_clears++;}
 void C3D_FrameSplit(u8){depth_splits++;}
 #endif
 static void record_vertex(int i) {
- auto *data=static_cast<Vertex *>(driver_vertices);
    RecordedVertex out={};out.state=driver;
-   memcpy(out.pos,data[i].pos,sizeof out.pos);memcpy(out.colour,data[i].color,sizeof out.colour);
-#ifndef BACKEND_REFERENCE
+#ifdef BACKEND_REFERENCE
+   auto *data=static_cast<Vertex *>(driver_vertices);
+   memcpy(out.pos,data[i].pos,sizeof out.pos);
+   memcpy(out.colour,data[i].color,sizeof out.colour);
+   memcpy(out.uv,data[i].uv,sizeof out.uv);
+#else
    if(world_palette_active) {
-     // Emulate the world shader's relative-addressed rigid transform. Read
-     // uniforms at submission time so premature palette reuse corrupts tests.
-     unsigned row=unsigned(out.pos[3]);assert(row%4==0 && row<WORLD_PALETTE_SIZE*4);
+     auto *data=static_cast<WorldVertex *>(driver_vertices);
+     for(unsigned k=0;k<4;k++)out.pos[k]=float(data[i].pos[k]);
+     for(unsigned c=0;c<4;c++)out.colour[c]=data[i].color[c]/255.f;
+     const unsigned stride_regs=world_lit_active?5u:4u;
+     const unsigned cap=world_lit_active?WORLD_LIT_PALETTE_SIZE:WORLD_PALETTE_SIZE;
+     const int base=world_lit_active?world_lit_matrix_uniform:world_matrix_uniform;
+     unsigned row=unsigned(data[i].pos[3]);assert(row%stride_regs==0 && row<cap*stride_regs);
      float position[4]={out.pos[0],out.pos[1],out.pos[2],1};
      for(unsigned j=0;j<4;j++) {
-       const auto &m=C3D_FVUnif[0][world_matrix_uniform+row+j];
+       const auto &m=C3D_FVUnif[0][base+row+j];
        out.pos[j]=m.x*position[0]+m.y*position[1]+m.z*position[2]+m.w;
      }
      // Canonical N64 clip depth for existing CPU/reference comparisons.
      out.pos[2]=2*out.pos[2]+out.pos[3];
+     if(world_lit_active) {
+       float nx=float(data[i].color[0])-128.f;
+       float ny=float(data[i].color[1])-128.f;
+       float nz=float(data[i].color[2])-128.f;
+       const auto &ld=C3D_FVUnif[0][base+row+4];
+       const auto &lc=C3D_FVUnif[0][world_lit_color_uniform];
+       const auto &ac=C3D_FVUnif[0][world_lit_ambient_uniform];
+       float d=std::max(0.f,nx*ld.x+ny*ld.y+nz*ld.z);
+       out.colour[0]=std::min(1.f,d*lc.x+ac.x);
+       out.colour[1]=std::min(1.f,d*lc.y+ac.y);
+       out.colour[2]=std::min(1.f,d*lc.z+ac.z);
+       out.colour[3]=float(data[i].color[3])/255.f;
+     }
+     memcpy(out.uv,data[i].uv,sizeof data[i].uv);
+     out.uv[2][0]=data[i].uv2[0]/4096.f;
+     out.uv[2][1]=data[i].uv2[1]/4096.f;
+   } else {
+     auto *data=static_cast<Vertex *>(driver_vertices);
+     memcpy(out.pos,data[i].pos,sizeof out.pos);
+     for(unsigned c=0;c<4;c++)out.colour[c]=data[i].color[c]/255.f;
+     if(!gpu_world)out.pos[2]=2*out.pos[2]+out.pos[3];
+     memcpy(out.uv,data[i].uv,sizeof data[i].uv);
+     out.uv[2][0]=data[i].uv2[0]/4096.f;
+     out.uv[2][1]=data[i].uv2[1]/4096.f;
    }
-   else if(!gpu_world)out.pos[2]=2*out.pos[2]+out.pos[3];
 #endif
-   memcpy(out.uv,data[i].uv,sizeof out.uv);
    for(const auto &env:driver.env)for(unsigned channel=0;channel<2;channel++)for(unsigned arg=0;arg<3;arg++) {
      unsigned src=((channel?env.srcAlpha:env.srcRgb)>>(arg*4))&15;
      if(src>=GPU_TEXTURE0 && src<=GPU_TEXTURE2)out.used_uv|=1u<<(src-GPU_TEXTURE0);
@@ -169,8 +205,9 @@ static void record_vertex(int i) {
 void C3D_DrawArrays(GPU_Primitive_t,int first,int count) {
  submissions++;draw_uniforms.push_back(C3D_FVUnif[0][0].x);
 #ifndef BACKEND_REFERENCE
- draw_eye_offsets.push_back(C3D_FVUnif[0][world_palette_active?world_stereo_uniform:clip_stereo_uniform].y);
- draw_world_depth.push_back(C3D_FVUnif[0][world_palette_active?world_stereo_uniform:clip_stereo_uniform].z);
+ const int su=world_palette_active?(world_lit_active?world_lit_stereo_uniform:world_stereo_uniform):clip_stereo_uniform;
+ draw_eye_offsets.push_back(C3D_FVUnif[0][su].y);
+ draw_world_depth.push_back(C3D_FVUnif[0][su].z);
 #endif
  for(int i=first;i<first+count;i++)record_vertex(i);
 }
@@ -178,8 +215,9 @@ void C3D_DrawElements(GPU_Primitive_t,int count,int type,const void *indices) {
  assert(type==C3D_UNSIGNED_SHORT && indices);
  submissions++;draw_uniforms.push_back(C3D_FVUnif[0][0].x);
 #ifndef BACKEND_REFERENCE
- draw_eye_offsets.push_back(C3D_FVUnif[0][world_palette_active?world_stereo_uniform:clip_stereo_uniform].y);
- draw_world_depth.push_back(C3D_FVUnif[0][world_palette_active?world_stereo_uniform:clip_stereo_uniform].z);
+ const int su=world_palette_active?(world_lit_active?world_lit_stereo_uniform:world_stereo_uniform):clip_stereo_uniform;
+ draw_eye_offsets.push_back(C3D_FVUnif[0][su].y);
+ draw_world_depth.push_back(C3D_FVUnif[0][su].z);
 #endif
  auto *elements=static_cast<const uint16_t *>(indices);
  for(int i=0;i<count;i++)record_vertex(elements[i]);
@@ -235,6 +273,9 @@ static void run_material(uint64_t id,uint32_t flags,bool scalar=false) {
  }
  barrier();
 }
+#ifndef BACKEND_REFERENCE
+#include "room_vbo.inc"
+#endif
 int main(int argc,char **argv) {
 #ifndef BACKEND_REFERENCE
  clip_stereo_uniform=4;world_stereo_uniform=88;
@@ -248,6 +289,11 @@ int main(int argc,char **argv) {
 #endif
  frame_count=1;in_frame=true;
  vertices=static_cast<Vertex *>(calloc(MAX_VERTICES,sizeof(Vertex)));assert(vertices);
+#ifndef BACKEND_REFERENCE
+ world_vertices=static_cast<WorldVertex *>(calloc(MAX_VERTICES,sizeof(WorldVertex)));assert(world_vertices);
+ world_lit_tilt_uniform=0;world_lit_stereo_uniform=4;world_lit_eye_uniform=5;
+ world_lit_matrix_uniform=6;world_lit_color_uniform=86;world_lit_ambient_uniform=87;
+#endif
  driver_vertices=vertices;
  scalar_ramp.data=reinterpret_cast<void *>(1004);
  noise_samples[0].data=reinterpret_cast<void *>(1005);noise_samples[1].data=reinterpret_cast<void *>(1006);
@@ -256,6 +302,9 @@ int main(int argc,char **argv) {
    t->gpu.width=t->gpu.height=64;t->gpu.data=reinterpret_cast<void *>(100+i);
    textures.push_back(t);
  }
+#ifndef BACKEND_REFERENCE
+ if(!strcmp(argv[1],"--room-vbo")){check_room_vbo();return 0;}
+#endif
  run_material(0x1000,0); // shaded opaque
  run_material(0x10001000,1); // shaded alpha
  run_material(0xd000020d210c818aULL,0x17); // crates + fog
@@ -283,9 +332,12 @@ int main(int argc,char **argv) {
      if(memcmp(&old.state,&current.state,sizeof old.state)) {
        fprintf(stderr,"GPU state differs at vertex %zu\n",i);abort();
      }
-     assert(!memcmp(old.pos,current.pos,sizeof old.pos));assert(!memcmp(old.colour,current.colour,sizeof old.colour));
+     assert(!memcmp(old.pos,current.pos,sizeof old.pos));
+     for(unsigned c=0;c<4;c++)assert(fabsf(old.colour[c]-current.colour[c])<=.501f/255.f);
      assert(old.used_uv==current.used_uv);
-     assert(!memcmp(old.uv,current.uv,sizeof old.uv));
+     assert(!memcmp(old.uv,current.uv,sizeof(float)*4));
+     assert(fabsf(old.uv[2][0]-current.uv[2][0])<=.501f/4096.f);
+     assert(fabsf(old.uv[2][1]-current.uv[2][1])<=.501f/4096.f);
    }
    assert(fgetc(f)==EOF);assert(merged_draws>0 && material_hits>material_builds);
    printf("PASS actual PICA backend: %zu ordered vertices and GPU state match reference except corrected opaque depth comparison; %u GPU submissions, %u merged draws, cache hits=%u builds=%u\n",recorded.size(),submissions,merged_draws,material_hits,material_builds);
@@ -300,7 +352,7 @@ int main(int argc,char **argv) {
      uint64_t h=t;h^=h>>33;
      if((unsigned(h^(h>>32))%64)==0)tokens.push_back(t);
    }
-   Vertex mesh[3]={};uint16_t indices[3]={0,1,2};
+   WorldVertex mesh[3]={};uint16_t indices[3]={0,1,2};
    for(unsigned frame=0;frame<9;frame++) {
      cache.begin_frame();
      for(auto token:tokens) {
@@ -392,6 +444,7 @@ int main(int argc,char **argv) {
    ShaderProgram test={};test.id0=0x1000;test.id1=0;
    gfx_cc_get_features(test.id0,test.id1,&test.cc);active=&test;
    auto source=make_vertices(test.cc,.4f);unsigned stride=source.size()/6;
+   for(unsigned i=0;i<3;i++){source[i*stride+0]=float(i*10);source[i*stride+1]=20.f;source[i*stride+2]=30.f;}
    for(unsigned i=3;i<6;i++)memcpy(source.data()+i*stride,source.data()+(i-3)*stride,stride*sizeof(float));
    uint64_t ids[6]={1,2,3,1,2,3};
    auto *elements=static_cast<uint16_t *>(calloc(MAX_VERTICES,sizeof(uint16_t)));
@@ -764,7 +817,7 @@ int main(int argc,char **argv) {
    native_pica_texture_lod(2);apply_sampler(&tex);assert(tex.gpu.minLevel==2 && tex.gpu.maxLevel==2);
    native_pica_texture_lod(3);apply_sampler(&tex);assert(tex.gpu.minLevel==3 && tex.gpu.maxLevel==3);
    native_pica_texture_lod(0);apply_sampler(&tex);assert(!tex.gpu.minLevel && !tex.gpu.maxLevel);
-   release_texture_lod_budget(&tex);C3D_TexDelete(&tex.gpu);for(auto &old:retired)C3D_TexDelete(&old);retired.clear();
+   release_texture_lod_budget(&tex);C3D_TexDelete(&tex.gpu);drain_all_retired();
  }
  {
    Texture tex={};tex.ready=true;tex.gpu.width=64;tex.gpu.height=64;tex.gpu.size=64*64*4;
@@ -1229,15 +1282,30 @@ int main(int argc,char **argv) {
    depth(true,true,true,false,0);assert(driver.depth_compare==GPU_GREATER && driver.depth_bias==0);
    viewport(40,0,320,240);scissor(40,0,320,240);stereo_active=true;
    depth(true,true,true,false,0);alpha(true,false);
-   size_t before_post=recorded.size();sharp_present();assert(recorded.size()==before_post+36);
-   for(unsigned eye=0;eye<2;eye++)for(unsigned pass=0;pass<3;pass++) {
-     const auto &v=recorded[before_post+eye*18+pass*6];
-     assert(v.state.target==(uintptr_t)sharp_output[eye]);
-     assert(v.state.textures[0]==(uintptr_t)sharp_tex[eye].data && v.state.textures[1]==(uintptr_t)sharp_tex[eye].data);
-     assert(v.state.viewport[2]==240u*samples && v.state.viewport[3]==400);
-     assert(v.state.scissor[0]==(pass?1u:0u) && !v.state.depth && !v.state.alpha);
-     assert(v.state.blend_eq==(pass==2?GPU_BLEND_REVERSE_SUBTRACT:GPU_BLEND_ADD));
-     assert(v.state.blend_dst==(pass?GPU_ONE:GPU_ZERO));
+   size_t before_post=recorded.size();sharp_present();
+   const unsigned sharp_eye=POST_BORDER_COUNT+12;
+   assert(recorded.size()==before_post+2*sharp_eye);
+   for(unsigned eye=0;eye<2;eye++) {
+     const auto &border=recorded[before_post+eye*sharp_eye];
+     assert(border.state.target==(uintptr_t)sharp_output[eye]);
+     assert(border.state.textures[0]==(uintptr_t)sharp_tex[eye].data && border.state.textures[1]==(uintptr_t)sharp_tex[eye].data);
+     assert(border.state.viewport[2]==240u*samples && border.state.viewport[3]==400);
+     assert(border.state.scissor[0]==0u && border.state.scissor[1]==0u && !border.state.depth && !border.state.alpha);
+     assert(border.state.blend_eq==GPU_BLEND_ADD && border.state.blend_src==GPU_ONE && border.state.blend_dst==GPU_ZERO);
+     for(unsigned j=0;j<POST_BORDER_COUNT;j++) {
+       const auto &bv=recorded[before_post+eye*sharp_eye+j];
+       assert(bv.pos[0]>=-1.f && bv.pos[0]<=1.f && bv.pos[1]>=-1.f && bv.pos[1]<=1.f);
+       assert(bv.uv[0][0]>=0.f && bv.uv[0][0]<=240.f*samples/sharp_tex[eye].width+1e-6f);
+       assert(bv.uv[0][1]>=0.f && bv.uv[0][1]<=400.f/512.f+1e-6f);
+     }
+     const auto &fused=recorded[before_post+eye*sharp_eye+POST_BORDER_COUNT];
+     assert(fused.state.target==(uintptr_t)sharp_output[eye]);
+     assert(fused.state.scissor[0]==1u && fused.state.scissor[1]==1u && !fused.state.depth && !fused.state.alpha);
+     assert(fused.state.blend_eq==GPU_BLEND_ADD && fused.state.blend_src==GPU_ONE && fused.state.blend_dst==GPU_ZERO);
+     const auto &pass2=recorded[before_post+eye*sharp_eye+POST_BORDER_COUNT+6];
+     assert(pass2.state.target==(uintptr_t)sharp_output[eye]);
+     assert(pass2.state.scissor[0]==1u && pass2.state.scissor[1]==1u && !pass2.state.depth && !pass2.state.alpha);
+     assert(pass2.state.blend_eq==GPU_BLEND_REVERSE_SUBTRACT && pass2.state.blend_src==GPU_ONE && pass2.state.blend_dst==GPU_ONE);
    }
    assert(driver.depth && driver.blend && driver_vertices==vertices && driver.target==(uintptr_t)target);
    assert(driver.viewport[2]==240u*samples && driver.viewport[3]==320);
@@ -1245,11 +1313,14 @@ int main(int argc,char **argv) {
    auto *same=target;update_sharp_targets(samples,3);assert(target==same && sharp_strength==3);
    update_sharp_targets(samples,6);assert(target==same && sharp_strength==6);
    in_frame=true;stereo_active=true;
-   before_post=recorded.size();sharp_present();assert(recorded.size()==before_post+36);
-   for(unsigned eye=0;eye<2;eye++)for(unsigned pass=0;pass<3;pass++) {
-     const auto &state=recorded[before_post+eye*18+pass*6].state;
-     assert(state.target==(uintptr_t)sharp_output[eye]);
-     assert(state.blend_eq==(pass==1?GPU_BLEND_REVERSE_SUBTRACT:GPU_BLEND_ADD));
+   before_post=recorded.size();sharp_present();assert(recorded.size()==before_post+2*sharp_eye);
+   for(unsigned eye=0;eye<2;eye++) {
+     const auto &fused=recorded[before_post+eye*sharp_eye+POST_BORDER_COUNT].state;
+     assert(fused.target==(uintptr_t)sharp_output[eye]);
+     assert(fused.blend_eq==GPU_BLEND_ADD && fused.blend_src==GPU_ONE && fused.blend_dst==GPU_ZERO);
+     const auto &pass2=recorded[before_post+eye*sharp_eye+POST_BORDER_COUNT+6].state;
+     assert(pass2.target==(uintptr_t)sharp_output[eye]);
+     assert(pass2.blend_eq==GPU_BLEND_ADD && pass2.blend_src==GPU_ONE && pass2.blend_dst==GPU_ONE);
    }
    in_frame=false;stereo_active=false;
    update_sharp_targets(samples,0);assert(!sharp_enabled && live_targets==3 && !live_sharp_textures);
@@ -1261,8 +1332,11 @@ int main(int argc,char **argv) {
      test_vignette_mode=mode;test_render_state=pose;update_sharp_targets(samples,0);
      assert(target==conditional_target && live_targets==conditional_targets && post_vignette==2);
      in_frame=true;stereo_active=true;size_t conditional_before=recorded.size();sharp_present();
-     unsigned expected=6+(native_vignette_active(mode,pose)?POST_VIGNETTE_COUNT:0);
+     const bool active_vig=native_vignette_active(mode,pose);
+     unsigned expected=active_vig?POST_VIGNETTE_COUNT:6u;
      assert(recorded.size()==conditional_before+2*expected);
+     assert(recorded[conditional_before].state.blend_src==GPU_ONE && recorded[conditional_before].state.blend_dst==GPU_ZERO);
+     assert(recorded[conditional_before].used_uv==1u);
      in_frame=false;stereo_active=false;
    }
    test_vignette_mode=0;test_render_state=0;test_vignette=0;update_sharp_targets(samples,0);
@@ -1272,7 +1346,7 @@ int main(int argc,char **argv) {
      test_vignette=vig;test_bloom=bloom;update_sharp_targets(samples,0);
      assert(sharp_enabled && live_targets==5 && live_sharp_textures==2);
      in_frame=true;stereo_active=true;before_post=recorded.size();sharp_present();
-     unsigned per_eye=6+(bloom?24:0)+(vig?POST_VIGNETTE_COUNT:0);
+     unsigned per_eye=!bloom?POST_VIGNETTE_COUNT:(6u+24u+(vig?POST_VIGNETTE_COUNT:0u));
      assert(recorded.size()==before_post+2*per_eye);
      for(unsigned eye=0;eye<2;eye++) {
        unsigned first=before_post+eye*per_eye;
@@ -1288,12 +1362,18 @@ int main(int argc,char **argv) {
          }
        }
        if(vig) {
-         unsigned start=first+6+(bloom?24:0);
+         unsigned start=first+(bloom?30u:0u);
          for(unsigned j=0;j<POST_VIGNETTE_COUNT;j++) {
-           const auto &v=recorded[start+j];assert(v.used_uv==0 && !v.state.depth);
+           const auto &v=recorded[start+j];assert(!v.state.depth);
            assert(v.pos[0]>=-1 && v.pos[0]<=1 && v.pos[1]>=-1 && v.pos[1]<=1);
            assert(v.colour[3]>=0 && v.colour[3]<=1);
-           assert(v.state.blend_src==GPU_SRC_ALPHA && v.state.blend_dst==GPU_ONE_MINUS_SRC_ALPHA);
+           if(bloom) {
+             assert(v.used_uv==0);
+             assert(v.state.blend_src==GPU_SRC_ALPHA && v.state.blend_dst==GPU_ONE_MINUS_SRC_ALPHA);
+           } else {
+             assert(v.used_uv==1u);
+             assert(v.state.blend_src==GPU_ONE && v.state.blend_dst==GPU_ZERO);
+           }
          }
        }
      }
@@ -1301,11 +1381,22 @@ int main(int argc,char **argv) {
    }
    auto *combined_target=target;update_sharp_targets(samples,6);assert(target==combined_target);
    in_frame=true;stereo_active=true;before_post=recorded.size();sharp_present();
-   assert(recorded.size()==before_post+2*(18+24+POST_VIGNETTE_COUNT));
+   assert(recorded.size()==before_post+2*(sharp_eye+24+POST_VIGNETTE_COUNT));
    in_frame=false;stereo_active=false;
-   test_grain=2;update_sharp_targets(samples,6);
+   // Sharp + vignette + ghost without grain fuses vignette and ghost into one blend pass.
+   test_ghost_contrast=80;test_black_floor=10;test_bloom=0;test_vignette=1;test_grain=0;
+   update_sharp_targets(samples,6);
    in_frame=true;stereo_active=true;before_post=recorded.size();sharp_present();
-   unsigned grain_eye=18+24+POST_VIGNETTE_COUNT+12;
+   assert(recorded.size()==before_post+2*(sharp_eye+POST_VIGNETTE_COUNT));
+   for(unsigned eye=0;eye<2;eye++) {
+     const auto &vg=recorded[before_post+eye*(sharp_eye+POST_VIGNETTE_COUNT)+sharp_eye].state;
+     assert(vg.blend_eq==GPU_BLEND_ADD && vg.blend_src==GPU_ONE && vg.blend_dst==GPU_SRC_ALPHA);
+     assert(!vg.depth && !vg.alpha);
+   }
+   in_frame=false;stereo_active=false;test_ghost_contrast=100;test_black_floor=0;
+   test_vignette=2;test_bloom=2;test_grain=2;update_sharp_targets(samples,6);
+   in_frame=true;stereo_active=true;before_post=recorded.size();sharp_present();
+   unsigned grain_eye=sharp_eye+24+POST_VIGNETTE_COUNT+12;
    assert(recorded.size()==before_post+2*grain_eye);
    for(unsigned eye=0;eye<2;eye++)for(unsigned pass=0;pass<2;pass++) {
      const auto &g=recorded[before_post+eye*grain_eye+grain_eye-12+pass*6];
@@ -1330,14 +1421,14 @@ int main(int argc,char **argv) {
   test_sharpness=test_vignette=test_bloom=test_grain=0;test_ghost_contrast=80;test_black_floor=10;
   in_frame=false;update_sharp_targets(samples,0);assert(sharp_enabled);
   in_frame=true;stereo_active=stereo;size_t before=recorded.size();sharp_present();
-  assert(recorded.size()==before+(stereo?24:6));
+  assert(recorded.size()==before+(stereo?12u:6u));
   if(stereo){
    const auto ghost=native_stereo_options::ghost(80,10);
-   assert((ghost_blend_colour&255)==unsigned(ghost.a*255+.5f));
    for(unsigned eye=0;eye<2;eye++){
-    const auto &state=recorded[before+eye*12+6].state;
-    assert(state.blend_src==GPU_ONE && state.blend_dst==GPU_CONSTANT_COLOR);
-    assert((state.env[0].color&255)==unsigned(ghost.b*255+.5f));
+    const auto &state=recorded[before+eye*6].state;
+    assert(state.blend_src==GPU_ONE && state.blend_dst==GPU_ZERO);
+    assert(state.env[0].funcRgb==GPU_MODULATE && (state.env[0].color&255)==unsigned(ghost.a*255+.5f));
+    assert(state.env[1].funcRgb==GPU_ADD && (state.env[1].color&255)==unsigned(ghost.b*255+.5f));
     assert(!state.depth && !state.alpha);
    }
   }
@@ -1347,7 +1438,7 @@ int main(int argc,char **argv) {
  test_ghost_contrast=80;fail_create=1;update_sharp_targets(1,0);
  assert(test_ghost_contrast==100 && test_black_floor==0 && !sharp_enabled);
  sharp_release_targets();if(watch_target){C3D_RenderTargetDelete(watch_target);watch_target=nullptr;}assert(!live_targets);
- puts("PASS actual GPU ghost reduction: one affine blend per stereo eye, disabled in 2D, native/AA surfaces, preserved alpha/depth and allocation-failure reset");
+ puts("PASS actual GPU ghost reduction: fused write-only pass in stereo, disabled in 2D, vignette+ghost fusion, native/AA surfaces, preserved alpha/depth and allocation-failure reset");
  { C3D_RenderTarget scene={};target=&scene;stereo_active=true;frontend_ui=watch_seen=false;
    test_stereo_auto=0;test_stereo_convergence=50;test_stereo_crosshair=1;update_stereo_depth(.016f);
    assert(world_convergence==1500 && !aim_depth.have && reticle_shift==0);
@@ -1357,19 +1448,38 @@ int main(int argc,char **argv) {
 
  // Evaluate the actual configured TEV stages and blend equations against
  // an independent unclamped unsharp reference, including both signs.
- auto fragment=[](const C3D_TexEnv *env,float center,float left,float right) {
-   float previous=0,buffer=0;
+ auto fragment_rgba=[](const C3D_TexEnv *env,float center,float left,float right,float primary_a=1.f,float *out_alpha=nullptr) {
+   float prev_rgb=0,prev_a=0,buf_rgb=0,buf_a=0;
    for(int stage=0;stage<6;stage++) {
-     const auto &e=env[stage];float v[3];
+     const auto &e=env[stage];float vr[3],va[3];
      for(int arg=0;arg<3;arg++) {
-       unsigned source=(e.srcRgb>>(arg*4))&15,op=(e.opRgb>>(arg*4))&15;
-       v[arg]=source==GPU_TEXTURE0?center:source==GPU_TEXTURE1?left:source==GPU_TEXTURE2?right:source==GPU_PREVIOUS?previous:source==GPU_PREVIOUS_BUFFER?buffer:source==GPU_CONSTANT?(op==GPU_TEVOP_RGB_SRC_ALPHA?(e.color>>24)/255.f:(e.color&255)/255.f):0;
+       unsigned sr=(e.srcRgb>>(arg*4))&15,opr=(e.opRgb>>(arg*4))&15;
+       float base_r=sr==GPU_TEXTURE0?center:sr==GPU_TEXTURE1?left:sr==GPU_TEXTURE2?right:sr==GPU_PRIMARY_COLOR?1.f:sr==GPU_PREVIOUS?prev_rgb:sr==GPU_PREVIOUS_BUFFER?buf_rgb:sr==GPU_CONSTANT?(e.color&255)/255.f:0.f;
+       if(opr==GPU_TEVOP_RGB_SRC_ALPHA)
+         base_r=sr==GPU_PREVIOUS?prev_a:sr==GPU_PREVIOUS_BUFFER?buf_a:sr==GPU_PRIMARY_COLOR?primary_a:sr==GPU_CONSTANT?(e.color>>24)/255.f:base_r;
+       vr[arg]=base_r;
+       unsigned sa=(e.srcAlpha>>(arg*4))&15,opa=(e.opAlpha>>(arg*4))&15;
+       float base_a=sa==GPU_PRIMARY_COLOR?primary_a:sa==GPU_PREVIOUS?prev_a:sa==GPU_PREVIOUS_BUFFER?buf_a:sa==GPU_CONSTANT?(e.color>>24)/255.f:sa==GPU_TEXTURE0?center:0.f;
+       if(opa==GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA)base_a=1.f-base_a;
+       va[arg]=base_a;
      }
-     previous=e.funcRgb==GPU_INTERPOLATE?v[0]*v[2]+v[1]*(1-v[2]):e.funcRgb==GPU_SUBTRACT?v[0]-v[1]:e.funcRgb==GPU_MODULATE?v[0]*v[1]:v[0];
-     previous=std::clamp(previous,0.f,1.f);
-     if(driver.buffer_rgb&(1u<<stage))buffer=previous;
+     auto eval=[](unsigned func,const float v[3]){
+       return func==GPU_INTERPOLATE?v[0]*v[2]+v[1]*(1-v[2]):
+              func==GPU_SUBTRACT?v[0]-v[1]:
+              func==GPU_MODULATE?v[0]*v[1]:
+              func==GPU_MULTIPLY_ADD?v[0]*v[1]+v[2]:
+              func==GPU_ADD?v[0]+v[1]:v[0];
+     };
+     prev_rgb=std::clamp(eval(e.funcRgb,vr),0.f,1.f);
+     prev_a=std::clamp(eval(e.funcAlpha,va),0.f,1.f);
+     if(driver.buffer_rgb&(1u<<stage))buf_rgb=prev_rgb;
+     if(driver.buffer_alpha&(1u<<stage))buf_a=prev_a;
    }
-   return previous;
+   if(out_alpha)*out_alpha=prev_a;
+   return prev_rgb;
+ };
+ auto fragment=[&](const C3D_TexEnv *env,float center,float left,float right) {
+   return fragment_rgba(env,center,left,right);
  };
  for(int level=1;level<=2;level++) {
    post_bloom_stages(level);C3D_TexEnv env[6];memcpy(env,driver.env,sizeof env);
@@ -1388,13 +1498,14 @@ int main(int argc,char **argv) {
  puts("PASS animated film grain: signed neutral noise, two passes, both AA modes/stereo eyes, animated UVs, combined effects and failure cleanup");
  puts("PASS vignette/bloom: independent toggles, both AA sizes/stereo eyes, blend/border/mesh bounds, source separation and actual bloom TEV math");
  for(int level=1;level<=6;level++) {
-   C3D_TexEnv passes[3][6];for(int pass=0;pass<3;pass++){sharp_set_stages(pass,level);memcpy(passes[pass],driver.env,sizeof driver.env);}
+   C3D_TexEnv fused[6],pass2[6];
+   sharp_set_fused_stages(level);memcpy(fused,driver.env,sizeof fused);
+   sharp_set_stages(2,level);memcpy(pass2,driver.env,sizeof pass2);
    for(int c=0;c<=255;c+=17)for(int l=0;l<=255;l+=17)for(int r=0;r<=255;r+=17) {
      float center=c/255.f,left=l/255.f,right=r/255.f;
-     float out=fragment(passes[0],center,left,right);
-     float sign=level>=4?-1.f:1.f;
-     out=std::clamp(out+sign*fragment(passes[1],center,left,right),0.f,1.f);
-     out=std::clamp(out-sign*fragment(passes[2],center,left,right),0.f,1.f);
+     float out=fragment(fused,center,left,right);
+     float sign=level>=4?1.f:-1.f;
+     out=std::clamp(out+sign*fragment(pass2,center,left,right),0.f,1.f);
      float difference=center-(left*(128/255.f)+right*(127/255.f));
      float reference;
      if(level>=4)reference=center-((level-3)*64/255.f)*std::copysign(std::max(std::fabs(difference)-8/255.f,0.f),difference);
@@ -1402,10 +1513,192 @@ int main(int argc,char **argv) {
      assert(std::fabs(out-reference)<.00001f);
    }
  }
+ {
+   const auto ghost=native_stereo_options::ghost(80,10);
+   const float ga=unsigned(ghost.a*255.f+.5f)/255.f,gb=unsigned(ghost.b*255.f+.5f)/255.f;
+   post_base_ghost_stages(ghost);C3D_TexEnv ge[6];memcpy(ge,driver.env,sizeof ge);
+   for(int c=0;c<=255;c+=17) {
+     float src=c/255.f;
+     assert(std::fabs(fragment(ge,src,0,0)-std::clamp(src*ga+gb,0.f,1.f))<.00001f);
+   }
+   for(int strength=1;strength<=2;strength++) {
+     const float vs=(strength==1?89:153)/255.f;
+     post_base_vignette_stages(strength,nullptr);C3D_TexEnv ve[6];memcpy(ve,driver.env,sizeof ve);
+     post_base_vignette_stages(strength,&ghost);C3D_TexEnv vge[6];memcpy(vge,driver.env,sizeof vge);
+     post_vignette_ghost_stages(strength,ghost);C3D_TexEnv vgb[6];memcpy(vgb,driver.env,sizeof vgb);
+     for(int c=0;c<=255;c+=51)for(int v=0;v<=255;v+=51) {
+       float src=c/255.f,va=v/255.f,vig_a=va*vs;
+       float expected_v=src*(1.f-vig_a);
+       float expected_vg=std::clamp(expected_v*ga+gb,0.f,1.f);
+       assert(std::fabs(fragment_rgba(ve,src,0,0,va)-expected_v)<.00001f);
+       assert(std::fabs(fragment_rgba(vge,src,0,0,va)-expected_vg)<.00001f);
+       float out_a=0.f,out_r=fragment_rgba(vgb,0,0,0,va,&out_a);
+       assert(std::fabs(std::clamp(out_r+src*out_a,0.f,1.f)-expected_vg)<.00001f);
+     }
+   }
+ }
  if(sharp_vertices){free(sharp_vertices);sharp_vertices=nullptr;}
- puts("PASS sharpness: AA/stereo targets, RGB8 resolve, 3 ordered passes per eye, border protection, state restoration, Off/failure cleanup and 24576 sharpening/smoothing TEV samples");
+ puts("PASS sharpness & fused post-process: AA/stereo targets, RGB8 resolve, border+fused+pass2, fused vignette/ghost TEV math, border protection, state restoration, Off/failure cleanup and 24576 sharpening/smoothing TEV samples");
+
+ // Phase 2.3: optional GPU_RB_RGB565 render-target performance mode.
+ {
+   test_sharpness=test_vignette=test_bloom=test_grain=0;test_ghost_contrast=100;test_black_floor=0;
+   in_frame=false;stereo_active=false;
+   for(int samples=1;samples<=2;samples++) {
+     assert(configure_top_samples(samples,true));
+     assert(top_fast_color && top_clear_color()==0x00000000u);
+     assert(target->frameBuf.colorFmt==GPU_RB_RGB565 && right_target->frameBuf.colorFmt==GPU_RB_RGB565);
+     assert(((target->transferFlags>>8)&7)==GX_TRANSFER_FMT_RGB565);
+     assert(((right_target->transferFlags>>8)&7)==GX_TRANSFER_FMT_RGB565);
+     watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+     test_sharpness=1;update_sharp_targets(samples,1,true);
+     assert(sharp_enabled && top_fast_color && live_targets==5 && live_sharp_textures==2);
+     assert(sharp_tex[0].fmt==GPU_RGB565 && sharp_tex[1].fmt==GPU_RGB565);
+     assert(target->frameBuf.colorFmt==GPU_RB_RGB565 && right_target->frameBuf.colorFmt==GPU_RB_RGB565);
+     assert(sharp_output[0]->frameBuf.colorFmt==GPU_RB_RGB565 && sharp_output[1]->frameBuf.colorFmt==GPU_RB_RGB565);
+     assert(((sharp_output[0]->transferFlags>>8)&7)==GX_TRANSFER_FMT_RGB565);
+     assert(((sharp_output[1]->transferFlags>>8)&7)==GX_TRANSFER_FMT_RGB565);
+     in_frame=true;stereo_active=true;size_t before_rgb565=recorded.size();sharp_present();
+     assert(recorded.size()==before_rgb565+2*(POST_BORDER_COUNT+12));
+     in_frame=false;stereo_active=false;
+     // Live toggle RGB565 -> RGBA8/RGB8 and back to Off cleanly.
+     update_sharp_targets(samples,1,false);
+     assert(sharp_enabled && !top_fast_color && top_clear_color()==0x000000ffu);
+     assert(sharp_tex[0].fmt==GPU_RGBA8 && sharp_output[0]->frameBuf.colorFmt==GPU_RB_RGB8);
+     assert(((sharp_output[0]->transferFlags>>8)&7)==GX_TRANSFER_FMT_RGB8);
+     test_sharpness=0;update_sharp_targets(samples,0,false);
+     assert(!sharp_enabled && !top_fast_color && live_targets==3 && !live_sharp_textures);
+     sharp_release_targets();if(watch_target){C3D_RenderTargetDelete(watch_target);watch_target=nullptr;}
+     assert(!live_targets && !live_sharp_textures);
+   }
+   test_fast_color=0;top_fast_color=false;assert(top_clear_color()==0x000000ffu);
+   if(sharp_vertices){free(sharp_vertices);sharp_vertices=nullptr;}
+   puts("PASS RGB565 performance mode: normal and post-process 1x/2x targets, clear colour, transfer format, live toggle and zero leaks");
+ }
+
+ // 2-frame in-flight protection for deferred double-buffered rendering.
+ {
+   PicaMeshCache mc;
+   PicaMeshCache::Key k1={0x1111ULL,1u,3u,8u,4u,{}};
+   PicaMeshCache::Key k2={0x2222ULL,1u,3u,8u,4u,{}};
+   float src_a[24]={},src_b[24]={};
+   for(unsigned i=0;i<3;i++){src_a[i*8]=float(i);src_a[i*8+7]=.25f;src_b[i*8]=float(i);src_b[i*8+7]=.75f;}
+   Vertex packed[3]={};float fog[3]={0,0,0};PicaInputPlan plan={};
+   mc.begin_frame(2);
+   uint32_t h1=0,h2=0;
+   assert(!mc.find(k1,src_a,h1));
+   auto *e1=mc.store(k1,h1,src_a,packed,plan,false,fog);assert(e1);
+   const int16_t orig_t=e1->gpu[0].uv2[1];
+   assert(!mc.find(k2,src_a,h2));
+   assert(mc.store(k2,h2,src_a,packed,plan,false,fog));
+   mc.begin_frame(2);
+   // k1 changed fog in Frame N+1: blocked and NOT mutated while Frame N is in flight.
+   assert(!mc.find(k1,src_b,h1));
+   assert(mc.blocked==1 && e1->gpu[0].uv2[1]==orig_t);
+   // k2 identical fog in Frame N+1: still hits cleanly without mutation.
+   assert(mc.find(k2,src_a,h2) && mc.hits==1);
+   mc.begin_frame(2);
+   // k1 untouched in Frame N+1 -> age=2 in Frame N+2: safe to mutate and hit.
+   assert(mc.find(k1,src_b,h1) && mc.blocked==0 && mc.hits==1);
+   assert(e1->gpu[0].uv2[1]==s16_uv2(pica_lookup_t(pica_ramp_coordinate(.75f))));
+   mc.clear();
+
+   PicaRetainedMesh rm;
+   WorldVertex wpacked[3]={};
+   PicaRetainedMesh::Key rk1={0xabcULL,0u,k1,plan,false,false};
+   PicaRetainedMesh::Key rk2={0xdefULL,0u,k1,plan,false,false};
+   uint16_t idx[3]={0,1,2};
+   rm.begin_frame(2);
+   assert(rm.store(rk1,wpacked,3,idx,0));
+   assert(rm.store(rk2,wpacked,3,idx,0));
+   rm.begin_frame(2);
+   // In-flight entries reject direct reuse (copied_to_frame=false) but allow stream copy.
+   assert(!rm.find(rk1,false) && rm.busy==1);
+   assert(rm.find(rk2,true) && rm.hits==1);
+   rm.begin_frame(2);
+   // rk1 was untouched in Frame N+1 -> age=2 in Frame N+2: direct reuse allowed again.
+   assert(rm.find(rk1,false) && rm.busy==0 && rm.hits==1);
+   rm.clear();
+   puts("PASS deferred 2-frame in-flight cache protection: mesh cache fog mutation guard and retained mesh direct-reuse guard");
+ }
+ // Compact 32-byte WorldVertex + PICA200 vertex-shader directional+ambient lighting.
+ {
+   static_assert(sizeof(Vertex)==40);
+   static_assert(sizeof(WorldVertex)==32);
+   const bool saved_in_frame=in_frame;in_frame=true;
+   DVLB_s dummy_dvlb={};
+   world_lit_shader=&dummy_dvlb;
+   world_lit_tilt_uniform=0;world_lit_stereo_uniform=4;world_lit_eye_uniform=5;
+   world_lit_matrix_uniform=6;world_lit_color_uniform=86;world_lit_ambient_uniform=87;
+   assert(native_pica_gpu_world_lit_supported()==0 || world_indices!=nullptr);
+   auto *elements=static_cast<uint16_t *>(calloc(MAX_VERTICES,sizeof(uint16_t)));assert(elements);
+   world_indices=elements;world_index_count=0;
+   assert(native_pica_gpu_world_lit_supported()==1);
+   ShaderProgram test={};test.id0=0x10001000;test.id1=1; // shaded alpha
+   gfx_cc_get_features(test.id0,test.id1,&test.cc);active=&test;
+   auto source=make_vertices(test.cc,.4f);unsigned stride=source.size()/6;
+   // Encode biased int8 normals into primary RGB and distinct alpha.
+   const int8_t norms[3][3]={{127,0,0},{0,127,0},{-127,0,0}};
+   for(unsigned i=0;i<6;i++) {
+     float *p=source.data()+i*stride;
+     p[0]=float((i%3)*100);p[1]=50.f;p[2]=-20.f;p[3]=1.f;
+     p[4]=float(norms[i%3][0]+128)/255.f;
+     p[5]=float(norms[i%3][1]+128)/255.f;
+     p[6]=float(norms[i%3][2]+128)/255.f;
+     p[7]=.5f;
+   }
+   size_t start=recorded.size();unsigned before=submissions;
+   unsigned rollovers=world_palette_rollovers;
+   for(unsigned part=0;part<WORLD_LIT_PALETTE_SIZE+2;part++) {
+     NativeGpuWorld w={};for(unsigned j=0;j<4;j++)w.rows[j][j]=1.f;
+     w.rows[0][3]=float(part*5);w.cull=2;w.lit=1;
+     w.light_dir[0]=1.f/127.f;w.light_dir[1]=0.f;w.light_dir[2]=0.f;
+     w.light_col[0]=.8f;w.light_col[1]=.4f;w.light_col[2]=.2f;
+     w.ambient_col[0]=.3f;w.ambient_col[1]=.2f;w.ambient_col[2]=.1f;
+     native_pica_gpu_world(&w);
+     draw(source.data(),source.size(),2);
+   }
+   native_pica_gpu_world(nullptr);
+   assert(submissions-before==2);
+   assert(world_palette_rollovers-rollovers==1);
+   assert(!world_lit_active && !world_palette_active && driver_attr_info==&clip_attr_info);
+   assert(recorded.size()-start==(WORLD_LIT_PALETTE_SIZE+2)*6);
+   // Vertex 0: normal (127,0,0) dot (1/127,0,0) = 1.0 -> (min(1, 0.8+0.3)=1.0, 0.6, 0.3), alpha=0.5
+   const auto &v0=recorded[start+0];
+   assert(fabsf(v0.colour[0]-1.f)<1e-3f && fabsf(v0.colour[1]-.6f)<1e-3f && fabsf(v0.colour[2]-.3f)<1e-3f && fabsf(v0.colour[3]-.5f)<.005f);
+   // Vertex 1: normal (0,127,0) dot = 0.0 -> ambient (0.3, 0.2, 0.1)
+   const auto &v1=recorded[start+1];
+   assert(fabsf(v1.colour[0]-.3f)<1e-3f && fabsf(v1.colour[1]-.2f)<1e-3f && fabsf(v1.colour[2]-.1f)<1e-3f);
+   // Vertex 2: normal (-127,0,0) dot = -1.0 -> clamped to 0 -> ambient (0.3, 0.2, 0.1)
+   const auto &v2=recorded[start+2];
+   assert(fabsf(v2.colour[0]-.3f)<1e-3f && fabsf(v2.colour[1]-.2f)<1e-3f && fabsf(v2.colour[2]-.1f)<1e-3f);
+   free(elements);world_indices=nullptr;world_index_count=0;world_lit_shader=nullptr;in_frame=saved_in_frame;
+   puts("PASS compact 32-byte WorldVertex + VS lighting: 18 lit parts rollover cleanly with exact directional+ambient+clamp+alpha shading and clip state restore");
+ }
+ // Native 800x240 Wide Mode (2D only): scene, post-process, viewport/scissor and zero leaks.
+ {
+   const bool saved_in_frame=in_frame;in_frame=false;stereo_active=false;
+   assert(configure_top_samples(1,false,true));
+   assert(top_wide_mode && target && !right_target && target->frameBuf.width==240 && target->frameBuf.height==800);
+   scene_view(0,0,400,240);scene_clip(0,0,400,240);
+   assert(driver.viewport[2]==240 && driver.viewport[3]==800);
+   assert(driver.scissor[2]==240 && driver.scissor[3]==800);
+   test_sharpness=2;update_sharp_targets(1,2,false,true);
+   assert(sharp_enabled && top_wide_mode && sharp_tex[0].width==256 && sharp_tex[0].height==1024);
+   assert(sharp_output[0] && !sharp_output[1] && sharp_output[0]->frameBuf.height==800);
+   in_frame=true;sharp_present();in_frame=false;
+   test_sharpness=0;update_sharp_targets(1,0,false,false);
+   assert(!sharp_enabled && !top_wide_mode && target && right_target && target->frameBuf.height==400);
+   sharp_release_targets();if(watch_target){C3D_RenderTargetDelete(watch_target);watch_target=nullptr;}
+   assert(!live_targets && !live_sharp_textures);
+   in_frame=saved_in_frame;
+   puts("PASS native 800x240 Wide Mode: direct 240x800 and post-process 256x1024->240x800 targets, 2x horizontal viewport/scissor, restore and zero leaks");
+ }
 
 #endif
  free(vertices);
+#ifndef BACKEND_REFERENCE
+ free(world_vertices);
+#endif
  for(unsigned i=1;i<textures.size();i++)delete textures[i];
 }

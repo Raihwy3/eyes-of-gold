@@ -37,11 +37,12 @@ static bool native_model_face_visible(const NativeModelFacing &facing,const Nati
     replace(needle,helper+needle)
     # The early batch proof precedes background depth/fog finalization. Do
     # not use original-topology faces to reject a subsequently simplified mesh.
-    needle='    if(native_gpu_batch_visibility(entry.triangles,entry.count)==2)return count;'
-    replace(needle,'''    unsigned native_batch_visibility=native_gpu_batch_visibility(entry.triangles,entry.count);
+    needle='    if(native_gpu_batch_visibility(vertex_mask)==2)return count;'
+    replace(needle,'''    unsigned native_batch_visibility=native_gpu_batch_visibility(vertex_mask);
     if(native_batch_visibility==2)return count;
     unsigned native_face_mode=rsp.geometry_mode&G_CULL_BOTH;
-    if(native_batch_visibility==1 && native_face_mode && !native_baked_packet && !native_lod_strength) {
+    const bool native_stereo_gpu_cull=native_stereo_cull_m>0.f && native_face_mode!=G_CULL_BOTH;
+    if(native_batch_visibility==1 && native_face_mode && !native_baked_packet && !native_lod_strength && !native_stereo_gpu_cull) {
         const auto &facing=native_face_context(native_gpu_vertices[entry.triangles[0].a].matrix_tag);
         bool visible=false;
         for(unsigned i=0;i<entry.count && !visible;i++)visible=native_model_face_visible(facing,entry.triangles[i],native_face_mode);
@@ -49,12 +50,12 @@ static bool native_model_face_visible(const NativeModelFacing &facing,const Nati
     }''')
     needle='''        world.cull=(rsp.geometry_mode&G_CULL_BOTH)==G_CULL_FRONT?1:
                    (rsp.geometry_mode&G_CULL_BOTH)==G_CULL_BACK?2:0;'''
-    replace(needle,'''        // CPU model-space face selection precedes packing; hardware float24
-        // winding must not discard a face that passed the reference predicate.
-        world.cull=0;
-        const NativeModelFacing *native_facing=native_face_mode?&native_face_context(native_gpu_vertices[triangles[0].a].matrix_tag):nullptr;''')
+    replace(needle,'''        // In mono, CPU model-space face selection precedes packing; in stereo,
+        // per-eye PICA hardware culling handles grazing corners after eye shift.
+        world.cull=native_stereo_gpu_cull?(native_face_mode==G_CULL_FRONT?1:native_face_mode==G_CULL_BACK?2:0):0;
+        const NativeModelFacing *native_facing=(native_face_mode && !native_stereo_gpu_cull)?&native_face_context(native_gpu_vertices[triangles[0].a].matrix_tag):nullptr;''')
     needle='            if(hidden)continue;'
-    replace(needle,needle+'\n            if(native_face_mode && !native_model_face_visible(*native_facing,t,native_face_mode))continue;')
+    replace(needle,needle+'\n            if(native_facing && !native_model_face_visible(*native_facing,t,native_face_mode))continue;')
     needle='    memset(native_gpu_vertices,0,sizeof native_gpu_vertices);'
     replace(needle,needle+'\n    native_face_tested=native_face_rejected=native_face_fallback=native_face_batches=0;memset(native_face_ready,0,sizeof native_face_ready);')
     needle='    const uint64_t perf_t1 = perf_t0 ? gfx_perf_now_ns() : 0;'

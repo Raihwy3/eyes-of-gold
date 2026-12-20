@@ -209,9 +209,28 @@ Gfx *native_baked_lod_begin(Gfx *gdl,const void *base,unsigned count) {
 /* Load generations are captured into each frame's command stream. The render
  * worker owns its binding cache; no cross-worker pointers or mutable caches. */
 #include "native_room_packets.h"
+#ifdef __3DS__
+#include "game/bg.h"
+extern void native_compile_room_program(const void *,unsigned,const void *,unsigned) __attribute__((weak));
+#endif
 static unsigned native_room_packet_generations[NATIVE_ROOM_CAPACITY];
 void native_room_packets_loaded(unsigned room) {
-    if(room<NATIVE_ROOM_CAPACITY && ++native_room_packet_generations[room]==0)++native_room_packet_generations[room];
+    if(room>=NATIVE_ROOM_CAPACITY)return;
+    if(++native_room_packet_generations[room]==0)++native_room_packet_generations[room];
+#ifdef __3DS__
+    if(native_compile_room_program) {
+        const s_room_info *info=&g_BgRoomInfo[room];
+        const void *vertices=info->vertices;
+        unsigned count=info->usize_point_index_binary>0 ? info->usize_point_index_binary/16 : 0;
+        if(info->csize_primary_DL_binary>0 && info->usize_primary_DL_binary>0) {
+            native_compile_room_program(info->ptr_expanded_mapping_info,info->usize_primary_DL_binary,vertices,count);
+            count=0;
+        }
+        if(info->csize_secondary_DL_binary>0 && info->ptr_secondary_expanded_mapping_info &&
+           info->usize_secondary_DL_binary>0)
+            native_compile_room_program(info->ptr_secondary_expanded_mapping_info,info->usize_secondary_DL_binary,vertices,count);
+    }
+#endif
 }
 Gfx *native_room_packets_begin(Gfx *gdl,unsigned room,const void *base,unsigned bytes) {
     if(room>=NATIVE_ROOM_CAPACITY || !base || bytes<sizeof(Gfx) || !native_room_packet_generations[room])return gdl;

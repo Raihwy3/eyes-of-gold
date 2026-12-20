@@ -5,6 +5,7 @@
 #include "native_launcher_ui.h"
 #include "native_game.h"
 #include "native_audio.h"
+#include "native_direct_sfx.h"
 #include "native_graphics.h"
 #include "native_input.h"
 #include "native_console.h"
@@ -68,19 +69,35 @@ static void native_render_entry(void *arg) {
   struct NativeRenderStart *start=arg;
   start->entry(start->arg);
 }
+// Audio initialization completes before the kernel starts either worker.
+// Use the actual backend, since a requested ADPCM bank can fall back to PCM.
+static int native_parallel_rooms(void) {
+  return (console_model==0 || console_model==1 || console_model==3) &&
+      native_audio_direct_active();
+}
 int native_platform_start_render(void *(*entry)(void *),void *arg,size_t stack_size) {
-  if(!native_console_is_new(console_model))return 0;
+  int core=2;
+  if(!native_console_is_new(console_model)) {
+    if(!native_parallel_rooms())return 0;
+    core=1;
+    // Leave the original pthread path available on restricted launchers.
+    Result result=APT_SetAppCpuTimeLimit(89);
+    if(R_FAILED(result))result=APT_SetAppCpuTimeLimit(50);
+    u32 reported=0;
+    if(R_FAILED(result) || R_FAILED(APT_GetAppCpuTimeLimit(&reported)) || reported<50) {
+      sysLogPrintf(2,"Render core 1 unavailable, keeping core 0");
+      return 0;
+    }
+    sysLogPrintf(2,"Render core 1 CPU allowance %lu%%",(unsigned long)reported);
+  }
   native_render_start.entry=entry;native_render_start.arg=arg;
-  Thread worker=threadCreate(native_render_entry,&native_render_start,stack_size,0x3f,2,true);
-  sysLogPrintf(2,"Render worker creation: requested core 2, %s",
-    worker?"created; entry will report actual core":"unavailable; falling back to original pthread/core 0");
+  Thread worker=threadCreate(native_render_entry,&native_render_start,stack_size,0x3f,core,true);
+  sysLogPrintf(2,"Render worker creation: requested core %d, %s",core,
+    worker?"created":"falling back to original pthread/core 0");
   return worker!=NULL;
 }
-/* Keep the original audio manager and its locks/queues intact. It owns the
- * CPU synthesizer, PCM voice processing, envelopes and reverb; NDSP continues
- * to sum dry voices independently. New models put this worker on core 0 so
- * launchers that redirect syscore requests to core 2 cannot crowd rendering.
- * Old models retain the existing syscore allowance/fallback policy. */
+// Preserve audio priority and the original event queues. In direct mode the
+// smaller producer shares core 0 with gameplay, leaving core 1 for rendering.
 static struct NativeAudioStart {
   void *(*entry)(void *);
   void *arg;
@@ -92,7 +109,7 @@ static void native_audio_entry(void *arg) {
   start->entry(start->arg);
 }
 int native_platform_start_audio(void *(*entry)(void *),void *arg,size_t stack_size) {
-  const int requested_core=native_console_is_new(console_model)?0:1;
+  const int requested_core=(native_console_is_new(console_model) || native_parallel_rooms())?0:1;
   if(requested_core==1) {
     /* CFW/launcher permissions differ. Ask for headroom; an idle audio worker
      * sleeps on its existing queues rather than consuming the whole allowance. */
@@ -252,20 +269,21 @@ static void boot_screen(const char *stage,unsigned done,unsigned total,int conve
   native_launcher_bar(26,5,40,overall,100);
   printf("\x1b[28;5HBuild " NATIVE_BUILD_ID);
   consoleSelect(&bottom);native_launcher_begin(&bottom);consoleClear();
-  native_launcher_bottom(converting==2?"MISSION READY":"MISSION PREPARATION");
-  native_launcher_text(8,5,"CONSOLE",32);
-  native_launcher_text(9,5,native_console_name(console_model),32);
+  native_launcher_text(11,5,"CONSOLE",32);
+  native_launcher_text(13,5,native_console_name(console_model),32);
   if(converting==2) {
-    native_launcher_text(13,5,"Game files are ready.",32);
-    native_launcher_text(15,5,"Starting the game...",32);
-    native_launcher_text(17,5,"Touch menus will appear here.",32);
+    native_launcher_text(17,5,"Game files are ready.",32);
+    native_launcher_text(19,5,"Touch menus will appear here.",32);
+    native_launcher_text(22,5,"Starting the game...",32);
+  } else if(converting) {
+    native_launcher_text(17,5,"Building files from your ROM.",32);
+    native_launcher_text(19,5,"Keep the console powered on.",32);
+    native_launcher_text(22,5,"B: Cancel preparation",32);
   } else {
-    native_launcher_text(13,5,converting?"BUILDING GAME FILES":"CHECKING GAME FILES",32);
-    native_launcher_text(15,5,stage,32);
-    native_launcher_message(17,converting?"Files are prepared from your ROM only when needed.":"Your saved settings will load automatically.",2);
-    native_launcher_text(20,5,converting?"Keep the console powered on.":"Preparing your mission...",32);
-    if(converting)native_launcher_text(21,5,"B: Cancel preparation",32);
+    native_launcher_text(17,5,"Checking game files.",32);
+    native_launcher_text(19,5,"Loading saved settings.",32);
   }
+  native_launcher_text(28,5,"Version " NATIVE_ENGINE_VERSION,32);
   native_launcher_decorate(&top,1);native_launcher_decorate(&bottom,0);
 }
 void native_platform_prepared(void) {

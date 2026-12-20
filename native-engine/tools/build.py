@@ -9,7 +9,7 @@ UPSTREAM_REV='fda76b69837e6c5aae436e0d3e798989e49b06d2'
 # implementations used internally by libctru. This changes symbol names only.
 GAME_LIBC=['strcpy','strncpy','strcat','strcmp','strncmp','toupper','isdigit','isalpha','isspace','strtol','sprintf']
 DEFS=['PORT=1','PLATFORM_3DS=1','_LANGUAGE_C=1','AVOID_UB=1','PAL=0','VERSION_US','LANG_US','REFRESH_NTSC','LEFTOVERDEBUG','LEFTOVERSPECTRUM','BUGFIX_R0','BYTEMATCH','__3DS__','osGetTime=ge_osGetTime',*[f'{name}=ge_{name}' for name in GAME_LIBC]]
-FLAGS=['-fmacro-prefix-map='+str(ROOT)+'=.','-std=gnu11','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mtp=soft','-O2','-fno-strict-aliasing','-funsigned-char','-fwrapv','-fno-stack-protector','-fno-short-enums','-fplan9-extensions','-fpermissive','-ffunction-sections','-fdata-sections','-w','-fmax-errors=4']
+FLAGS=['-fmacro-prefix-map='+str(ROOT)+'=.','-std=gnu11','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mtp=soft','-fno-math-errno','-O2','-fno-strict-aliasing','-funsigned-char','-fwrapv','-fno-stack-protector','-fno-short-enums','-fplan9-extensions','-fpermissive','-ffunction-sections','-fdata-sections','-w','-fmax-errors=4']
 INCLUDES=[TARGET/'include',BUILD/'overlay',UP/'port/shim',UP,UP/'include',UP/'include/PR',UP/'src',UP/'src/game',UP/'src/libultra',UP/'src/libultra/audio',UP/'port/include',BUILD/'include',BUILD/'overlay',Path('/opt/devkitpro/libctru/include')]
 def prepare():
     revision=subprocess.check_output(['git','-C',str(UP),'rev-parse','HEAD'],text=True).strip()
@@ -371,11 +371,116 @@ def source_path(rel):
         if text.count(old)!=1:raise ValueError('Original language lookup changed')
         text=text.replace(old,old+'\n    const char *native=native_string((unsigned)slotID);\n    if(native)return (u8 *)native;')
         dest=BUILD/'overlay/language.c';dest.write_text(text);return dest
+    if str(rel)=='src/game/matrixmath.c':
+        text='#include <string.h>\n#include "native_arm11_vfp.h"\n'+source.read_text()
+        changes={
+            '''void matrix_4x4_copy(Mtxf *src, Mtxf *dst)
+{
+    s32 i, j;
+    for (i = 0; i < 4; i++)
+    {
+        for (j = 0; j < 4; j++)
+        {
+            dst->m[i][j] = src->m[i][j];
+        }
+    }
+}''':'''void matrix_4x4_copy(Mtxf *src, Mtxf *dst)
+{
+    native_mtx4_copy(dst, src);
+}''',
+            '''void matrix_4x4_multiply_in_place(Mtxf *lhs, Mtxf *rhs)
+{
+    Mtxf result;
+    matrix_4x4_multiply(lhs, rhs, &result);
+    matrix_4x4_copy(&result, rhs);
+}''':'''void matrix_4x4_multiply_in_place(Mtxf *lhs, Mtxf *rhs)
+{
+    native_mtx4_mul(rhs->m, rhs->m, lhs->m);
+}''',
+            '''void matrix_4x4_multiply_homogeneous_in_place(Mtxf *lhs, Mtxf *rhs)
+{
+    Mtxf result;
+    matrix_4x4_multiply_homogeneous(lhs, rhs, &result);
+    matrix_4x4_copy(&result, rhs);
+}''':'''void matrix_4x4_multiply_homogeneous_in_place(Mtxf *lhs, Mtxf *rhs)
+{
+    native_mtx4_mul_homog(rhs->m, rhs->m, lhs->m);
+}''',
+            '''void matrix_4x4_multiply(Mtxf *lhs, Mtxf *rhs, Mtxf *result)
+{
+    s32 i, j;
+    for (i = 0; i < 4; i++)
+    {
+        for (j = 0; j < 4; j++)
+        {
+            result->m[j][i] = lhs->m[0][i] * rhs->m[j][0] + lhs->m[1][i] * rhs->m[j][1] + lhs->m[2][i] * rhs->m[j][2] + lhs->m[3][i] * rhs->m[j][3];
+        }
+    }
+}''':'''void matrix_4x4_multiply(Mtxf *lhs, Mtxf *rhs, Mtxf *result)
+{
+    native_mtx4_mul(result->m, rhs->m, lhs->m);
+}''',
+            '''void matrix_4x4_multiply_homogeneous(Mtxf *lhs, Mtxf *rhs, Mtxf *result)
+{
+    s32 i, j;
+    for (i = 0; i < 3; i++)
+    {
+        for (j = 0; j < 4; j++)
+        {
+            result->m[j][i] = (lhs->m[0][i] * rhs->m[j][0]) + (lhs->m[1][i] * rhs->m[j][1]) + (lhs->m[2][i] * rhs->m[j][2]);
+            if (j == 3)
+            {
+                result->m[j][i] += lhs->m[3][i];
+            }
+        }
+    }
+
+    result->m[0][3] = 0.0f;
+    result->m[1][3] = 0.0f;
+    result->m[2][3] = 0.0f;
+    result->m[3][3] = 1.0f;
+}''':'''void matrix_4x4_multiply_homogeneous(Mtxf *lhs, Mtxf *rhs, Mtxf *result)
+{
+    native_mtx4_mul_homog(result->m, rhs->m, lhs->m);
+}''',
+        }
+        for old,new in changes.items():
+            if text.count(old)!=1:raise ValueError('Original matrixmath routine changed')
+            text=text.replace(old,new)
+        dest=BUILD/'overlay/matrixmath.c';dest.parent.mkdir(exist_ok=True);dest.write_text(text);return dest
     if str(rel)=='src/game/bondview.c':
-        text='#include "native_controls.h"\n'+source.read_text()
+        text='#include "native_controls.h"\n#include "native_frustum_cache.h"\n'+source.read_text()
         old='cur_player_set_control_type(get_player_control_style(get_cur_playernum()));'
         if text.count(old)!=1:raise ValueError('Original control restore changed')
         text=text.replace(old,'cur_player_set_control_type(native_controls_restore(get_player_control_style(get_cur_playernum())));')
+        sig='bool camIsPosInScreenBox(coord3d *pos, f32 margin, bbox2d *box)\n{'
+        if text.count(sig)!=1:raise ValueError('Original camIsPosInScreenBox changed')
+        a=text.index(sig);b=text.index('\n}\n',a)+3
+        body=text[a:b]
+        if body.count('g_CamFrustumNearOffset')!=1 or body.count('bottomoffset + margin')!=1:
+            raise ValueError('Original camIsPosInScreenBox body changed')
+        replacement='''bool camIsPosInScreenBox(coord3d *pos, f32 margin, bbox2d *box)
+{
+    static struct NativeFrustumBoxCache native_cam_box_cache;
+    return native_frustum_box_test(
+        &native_cam_box_cache,
+        g_CurrentPlayer->viewtoworldmtxf->m,
+        g_CamFrustumNearOffset,
+        g_CurrentPlayer->c_screenleft,
+        g_CurrentPlayer->c_screentop,
+        g_CurrentPlayer->c_halfwidth,
+        g_CurrentPlayer->c_halfheight,
+        g_CurrentPlayer->c_scalex,
+        g_CurrentPlayer->c_scaley,
+        pos->f,
+        margin,
+        box->min.x,
+        box->min.y,
+        box->max.x,
+        box->max.y) ? TRUE : FALSE;
+}
+'''
+        text=text[:a]+replacement+text[b:]
         dest=BUILD/'overlay/bondview.c';dest.write_text(text);return dest
     if str(rel)=='src/game/chr.c':
         text=source.read_text()
@@ -530,6 +635,31 @@ def source_path(rel):
         text=text.replace(old,'    end = (u8 *)specialportalarray + sizeof(specialportalarray); /* Native globals are not adjacent. */')
 
         text='#include "native_room_render.h"\n'+text
+        # Expand the portal before its cached bounds are intersected with
+        # parent rooms. The player viewport still clips the resulting box.
+        text='#include "pica_portal.h"\nextern uint32_t native_pica_portal_eyes(void) __attribute__((weak));\n'+text
+        start=text.index('s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)\n{')
+        end=text.index('    cache->bbox.min.x = bbox->min.x;',start)
+        body=text[start:end]
+        for anchor,extra in [
+            ('    coord3d points[19];','    f32 nearest=1e30f;'),
+            ('                transform3Dto2DWithZScaling(&points[j], &screenpos);',
+             '                if(-points[j].z<nearest)nearest=-points[j].z;'),
+        ]:
+            assert body.count(anchor)==1
+            body=body.replace(anchor,anchor+'\n'+extra)
+        anchor='    bbox->min.x = bounds.min.x;'
+        assert body.count(anchor)==1
+        body=body.replace(anchor,"""    if (onscreencount > 0) {
+        uint32_t eyes=native_pica_portal_eyes ? native_pica_portal_eyes() : 0;
+        f32 pad=pica_portal_pad(eyes,nearest*mCurrentLevelVisibilityScale,g_CurrentPlayer->viewx);
+        bounds.min.x-=pad;
+        bounds.max.x+=pad;
+        bounds.min.y-=1.f;
+        bounds.max.y+=1.f;
+    }
+"""+anchor)
+        text=text[:start]+body+text[end:]
         old_reset='    levelentry_index = 0;'
         assert text.count(old_reset)==1
         text=text.replace(old_reset,old_reset+'\n    native_room_render_reset();')
@@ -588,6 +718,20 @@ def source_path(rel):
         assert text.count(loaded)==1
         text=text.replace(loaded,'    if(native_room_packets_loaded)native_room_packets_loaded(roomID);\n'+loaded)
         text=text.replace(old,'            if(native_room_packets_begin)gdl=native_room_packets_begin(gdl,room_index,g_BgRoomInfo[room_index].ptr_expanded_mapping_info,g_BgRoomInfo[room_index].usize_primary_DL_binary);\n'+old+'\n            gDma0p(gdl++,NATIVE_ROOM_PACKET_COMMAND,0,0);')
+        # Preserve the secondary pass's matrix, segment and blend order.
+        secondary='            gSPDisplayList(gdl++, OS_K0_TO_PHYSICAL(g_BgRoomInfo[room_index].ptr_secondary_expanded_mapping_info));'
+        assert text.count(secondary)==1
+        text=text.replace(secondary,"""            extern int native_setting_gpu_rooms(void) __attribute__((weak));
+            int direct_secondary=native_setting_gpu_rooms && native_setting_gpu_rooms() && native_room_packets_begin;
+            if(direct_secondary) {
+                gDma0p(gdl++,NATIVE_SCENERY_COMMAND,0,7);
+                gdl=native_room_packets_begin(gdl,room_index,g_BgRoomInfo[room_index].ptr_secondary_expanded_mapping_info,g_BgRoomInfo[room_index].usize_secondary_DL_binary);
+            }
+"""+secondary+"""
+            if(direct_secondary) {
+                gDma0p(gdl++,NATIVE_ROOM_PACKET_COMMAND,0,0);
+                native_scenery_scope(gdl++,0);
+            }""")
         dest=BUILD/'overlay/bg.c' ;dest.write_text(text);return dest
     if str(rel)=='src/game/loadobjectmodel.c':
         text=source.read_text()
@@ -805,10 +949,12 @@ static f32 native_frontend_aspect(f32 authored) {
         text=text.replace(old,'\t\t\t\tif (rz_hufts > NATIVE_HUFT_ENTRIES || z + 1 > NATIVE_HUFT_ENTRIES - rz_hufts)\n\t\t\t\t\tsysFatalError("Original inflate Huffman workspace exhausted (%u + %u)",rz_hufts,z+1);\n'+old)
         dest=BUILD/'overlay/zlib.c';dest.write_text(text)
         return dest
-    if str(rel)=='src/libultrare/audio/reverb.c':
+    if str(rel)=='src/libultrare/audio/env.c':
         import dsp_audio
-        text=dsp_audio.reverb(source.read_text())
-        dest=BUILD/'overlay/reverb.c';dest.write_text(text);return dest
+        dest=BUILD/'overlay/env.c';dest.write_text(dsp_audio.envelope(source.read_text()));return dest
+    if str(rel)=='src/libultrare/audio/reverb.c':
+        # Keep the compiler's __FILE__ string stable across build roots.
+        dest=BUILD/'overlay/reverb.c';dest.write_text(source.read_text());return dest
     if str(rel)=='src/libultra/audio/synthesizer.c':
         import dsp_audio
         text=dsp_audio.synth(source.read_text())
@@ -823,8 +969,6 @@ static f32 native_frontend_aspect(f32 authored) {
         needle='    while (nbytes > 0) {'
         assert text.count(needle)==1
         text=text.replace(needle,needle+'\n        if(native_audio_pcm_frame(native_pcm_book,in,out[-2],out[-1],out)) {\n            in+=9;out+=16;nbytes-=32;continue;\n        }')
-        import dsp_audio
-        text=dsp_audio.mixer(text)
         dest=BUILD/'overlay/mixer.c';dest.write_text(text);return dest
     if str(rel)=='src/audi.c':
         text='#include "native_audio.h"\n'+source.read_text()
@@ -834,7 +978,7 @@ static f32 native_frontend_aspect(f32 authored) {
         text='#include "native_dsp_mix.h"\n#include "native_audio_pcm.h"\n#include "system.h"\n'+text
         render='    cmdlp = (Acmd*)alAudioFrame(g_AudioManager.cmdList[g_CurrentAcmdList], &g_CommandLength, outBuffer, info->frameSamples);'
         assert text.count(render)==1
-        text=text.replace(render,'    native_dsp_mix_begin(info->data,info->frameSamples);\n    const uint64_t native_audio_start=sysGetMicroseconds();\n'+render+'\n    native_dsp_mix_end();'+'\n    static uint64_t native_audio_work,native_audio_peak;\n    static unsigned native_audio_frames;\n    const uint64_t native_audio_elapsed=sysGetMicroseconds()-native_audio_start;\n    native_audio_work+=native_audio_elapsed;if(native_audio_elapsed>native_audio_peak)native_audio_peak=native_audio_elapsed;\n    if(++native_audio_frames==300) {\n        uint32_t hits,misses;native_audio_pcm_stats(&hits,&misses);\n        sysLogPrintf(LOG_NOTE,"Audio work: avgUs=%u peakUs=%u PCMframes=%u decodeFallbacks=%u",(unsigned)(native_audio_work/300),(unsigned)native_audio_peak,hits,misses);\n        uint32_t dsp_spans,dsp_samples,dsp_fallbacks;native_dsp_mix_stats(&dsp_spans,&dsp_samples,&dsp_fallbacks);\n        sysLogPrintf(LOG_NOTE,"DSP dry mix: spans=%u samples=%u CPUfallbacks=%u",dsp_spans,dsp_samples,dsp_fallbacks);\n        native_audio_frames=0;native_audio_work=native_audio_peak=0;\n    }\n')
+        text=text.replace(render,'    native_dsp_mix_begin(info->data,info->frameSamples);\n    const uint64_t native_audio_start=sysGetMicroseconds();\n'+render+'\n    native_dsp_mix_end();'+'\n    static uint64_t native_audio_work,native_audio_peak;\n    static unsigned native_audio_frames;\n    const uint64_t native_audio_elapsed=sysGetMicroseconds()-native_audio_start;\n    native_audio_work+=native_audio_elapsed;if(native_audio_elapsed>native_audio_peak)native_audio_peak=native_audio_elapsed;\n    if(++native_audio_frames==300) {\n        uint32_t hits,misses;native_audio_pcm_stats(&hits,&misses);\n        sysLogPrintf(LOG_NOTE,"Audio work: avgUs=%u peakUs=%u PCMframes=%u decodeFallbacks=%u",(unsigned)(native_audio_work/300),(unsigned)native_audio_peak,hits,misses);\n        native_audio_frames=0;native_audio_work=native_audio_peak=0;\n    }\n')
         # alAudioFrame already executes the CPU mixer synchronously. There
         # is no remaining RSP audio task: routing its completion through the
         # shared RSP scheduler needlessly waits for a graphics frame to end.
@@ -994,7 +1138,7 @@ static f32 native_frontend_aspect(f32 authored) {
         (dest.parent/'indy_comms.patch').write_text(''.join(difflib.unified_diff(source.read_text().splitlines(True),text.splitlines(True),fromfile='upstream/src/game/indy_comms.c',tofile='native/src/game/indy_comms.c')))
         return dest
     if str(rel)=='port/fast3d/gfx_pc.cpp':
-        text='#include "native_cull.h"\n'+source.read_text()
+        text='#include "native_arm11_vfp.h"\n#include "native_cull.h"\n'+source.read_text()
         changes={
             'Gfx* overlay = optionsOverlayEmit();':'Gfx* overlay = nullptr; /* No desktop options overlay on 3DS. */',
             'static inline void *seg_addr(uintptr_t w1) {':'static inline void *seg_addr(uintptr_t w1) {\n    w1 = native_ram_translate_kseg(w1);',
@@ -1109,14 +1253,74 @@ static f32 native_frontend_aspect(f32 authored) {
         text=model_face_cull.apply(text)
         import cpu_world_indices
         text=cpu_world_indices.apply(text)
+        old_mtx='''static void gfx_matrix_mul(float res[4][4], const float a[4][4], const float b[4][4]) {
+    float tmp[4][4];
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            tmp[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+        }
+    }
+    memcpy(res, tmp, sizeof(tmp));
+}'''
+        new_mtx='''static __attribute__((noinline)) void gfx_matrix_mul(float res[4][4], const float a[4][4], const float b[4][4]) {
+    native_mtx4_mul(res, a, b);
+}'''
+        if text.count(old_mtx)!=1:raise ValueError('Original gfx_matrix_mul changed')
+        text=text.replace(old_mtx,new_mtx)
+        for old_div,new_mul in (
+            ('intensity /= 127.0f;','intensity *= (1.0f / 127.0f);'),
+            ('dotx /= 127.0f;','dotx *= (1.0f / 127.0f);'),
+            ('doty /= 127.0f;','doty *= (1.0f / 127.0f);'),
+        ):
+            if text.count(old_div)!=1:raise ValueError('Original lighting normalize changed: '+old_div)
+            text=text.replace(old_div,new_mul)
         import deferred_cpu_rooms
         text=deferred_cpu_rooms.apply(text)
+        old_loop='''    if (!fast3d_ptr_ok(vertices) || dest_index + n_vertices > MAX_VERTICES) {
+        return; /* D146 */
+    }
+
+    for (size_t i = 0; i < n_vertices; i++, dest_index++) {
+        const Vtx* v = &vertices[i];'''
+        new_loop='''    if (!fast3d_ptr_ok(vertices) || dest_index + n_vertices > MAX_VERTICES) {
+        return; /* D146 */
+    }
+
+    float native_vtx_xyzw[MAX_VERTICES][4];
+    bool native_vtx_pre = false;
+    if (!gpu_load && !cpu_room_tag && !native_baked_packet && n_vertices >= 4) {
+        float native_vtx_xyz[MAX_VERTICES][3];
+        for (size_t k = 0; k < n_vertices; k++) {
+            native_vtx_xyz[k][0] = vertices[k].v.ob[0];
+            native_vtx_xyz[k][1] = vertices[k].v.ob[1];
+            native_vtx_xyz[k][2] = vertices[k].v.ob[2];
+        }
+        native_vtx_batch_transform(rsp.MP_matrix, native_vtx_xyz, native_vtx_xyzw, (unsigned)n_vertices);
+        native_vtx_pre = true;
+    }
+    for (size_t i = 0; i < n_vertices; i++, dest_index++) {
+        const Vtx* v = &vertices[i];'''
+        if text.count(old_loop)!=1:raise ValueError('Original gfx_sp_vertex loop changed')
+        text=text.replace(old_loop,new_loop)
+        old_xyzw='''        float x = gpu.valid?0.f:v->v.ob[0] * rsp.MP_matrix[0][0] + v->v.ob[1] * rsp.MP_matrix[1][0] + v->v.ob[2] * rsp.MP_matrix[2][0] + rsp.MP_matrix[3][0];
+        float y = gpu.valid?0.f:v->v.ob[0] * rsp.MP_matrix[0][1] + v->v.ob[1] * rsp.MP_matrix[1][1] + v->v.ob[2] * rsp.MP_matrix[2][1] + rsp.MP_matrix[3][1];
+        float z = v->v.ob[0] * rsp.MP_matrix[0][2] + v->v.ob[1] * rsp.MP_matrix[1][2] + v->v.ob[2] * rsp.MP_matrix[2][2] + rsp.MP_matrix[3][2];
+        float w = v->v.ob[0] * rsp.MP_matrix[0][3] + v->v.ob[1] * rsp.MP_matrix[1][3] + v->v.ob[2] * rsp.MP_matrix[2][3] + rsp.MP_matrix[3][3];'''
+        new_xyzw='''        float x = native_vtx_pre ? native_vtx_xyzw[i][0] : (gpu.valid?0.f:v->v.ob[0] * rsp.MP_matrix[0][0] + v->v.ob[1] * rsp.MP_matrix[1][0] + v->v.ob[2] * rsp.MP_matrix[2][0] + rsp.MP_matrix[3][0]);
+        float y = native_vtx_pre ? native_vtx_xyzw[i][1] : (gpu.valid?0.f:v->v.ob[0] * rsp.MP_matrix[0][1] + v->v.ob[1] * rsp.MP_matrix[1][1] + v->v.ob[2] * rsp.MP_matrix[2][1] + rsp.MP_matrix[3][1]);
+        float z = native_vtx_pre ? native_vtx_xyzw[i][2] : (v->v.ob[0] * rsp.MP_matrix[0][2] + v->v.ob[1] * rsp.MP_matrix[1][2] + v->v.ob[2] * rsp.MP_matrix[2][2] + rsp.MP_matrix[3][2]);
+        float w = native_vtx_pre ? native_vtx_xyzw[i][3] : (v->v.ob[0] * rsp.MP_matrix[0][3] + v->v.ob[1] * rsp.MP_matrix[1][3] + v->v.ob[2] * rsp.MP_matrix[2][3] + rsp.MP_matrix[3][3]);'''
+        if text.count(old_xyzw)!=1:raise ValueError('Original gfx_sp_vertex transform changed')
+        text=text.replace(old_xyzw,new_xyzw)
         import room_packets
         text=room_packets.apply(text)
         import material_work
         text=material_work.apply(text)
         import quad_batches
         text=quad_batches.apply(text)
+        text=dynamic_stereo.stereo_cull(text)
+        import gbi_stream
+        text=gbi_stream.apply(text)
         dest=BUILD/'overlay/gfx_pc.cpp';dest.parent.mkdir(exist_ok=True);dest.write_text(text)
         (dest.parent/'gfx_pc.patch').write_text(''.join(difflib.unified_diff(source.read_text().splitlines(True),text.splitlines(True),fromfile='upstream/port/fast3d/gfx_pc.cpp',tofile='native/port/fast3d/gfx_pc.cpp')))
         return dest
@@ -1363,7 +1567,7 @@ def compile_one(rel):
     cpp=rel.suffix=='.cpp';compiler=CC.with_name('arm-none-eabi-g++') if cpp else CC
     flags=[s for s in FLAGS if not cpp or s not in ('-std=gnu11','-fplan9-extensions','-fpermissive')]
     if cpp:flags+=['-std=gnu++20','-fno-rtti','-fno-exceptions']
-    if str(rel).startswith('port/fast3d/'):flags+=['-O2']
+    if str(rel) in ('port/fast3d/gfx_pc.cpp','port/fast3d/gfx_cc.cpp','port/src/mixer.c','src/game/matrixmath.c'):flags=['-O3' if s=='-O2' else s for s in flags]
     defs=[s for s in DEFS if not cpp or not any(s.startswith(n+'=') for n in GAME_LIBC)]
     system=['-I'+str(BUILD/'include/libultra-system')] if str(rel)=='port/src/libultra.c' else []
     if cpp:system+=['-I'+str(UP/'port/fast3d')]

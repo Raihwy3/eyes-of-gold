@@ -18142,15 +18142,15 @@
     },
     {
       "unit": "options.c",
-      "section": ".rodata.native_menu_option_text.str1.4",
-      "destination": ".data.eog_rom_strings_b23b146a42b03eba",
+      "section": ".rodata.native_menu_option_text.part.0.str1.4",
+      "destination": ".data.eog_rom_strings_40a9d37ad92ea36d",
       "bytes": 143,
-      "sha256": "7ab9822f52ef90d0759fbb3632177580ed10fb82eaf99954aaabf67e204b934c",
+      "sha256": "887d62b84cbdad3cd1b93b4a61c8ff3fce263821ef315302b4e2d07055cf551c",
       "rows": [
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_b23b146a42b03eba_0",
-          "link_name": "eog_rom_string_b23b146a42b03eba_0",
+          "symbol": "eog_rom_string_40a9d37ad92ea36d_0",
+          "link_name": "eog_rom_string_40a9d37ad92ea36d_0",
           "bytes": 2,
           "bank": "cdata",
           "source_offset": 41573,
@@ -18167,15 +18167,15 @@
             ]
           ],
           "hash": 1137529896,
-          "pool_section": ".rodata.native_menu_option_text.str1.4",
-          "pool_destination": ".data.eog_rom_strings_b23b146a42b03eba",
+          "pool_section": ".rodata.native_menu_option_text.part.0.str1.4",
+          "pool_destination": ".data.eog_rom_strings_40a9d37ad92ea36d",
           "pool_offset": 0,
           "storage": "zeroed-string-pool"
         },
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_b23b146a42b03eba_68",
-          "link_name": "eog_rom_string_b23b146a42b03eba_68",
+          "symbol": "eog_rom_string_40a9d37ad92ea36d_68",
+          "link_name": "eog_rom_string_40a9d37ad92ea36d_68",
           "bytes": 6,
           "bank": "cdata",
           "source_offset": 196252,
@@ -18212,8 +18212,8 @@
             ]
           ],
           "hash": 1048815200,
-          "pool_section": ".rodata.native_menu_option_text.str1.4",
-          "pool_destination": ".data.eog_rom_strings_b23b146a42b03eba",
+          "pool_section": ".rodata.native_menu_option_text.part.0.str1.4",
+          "pool_destination": ".data.eog_rom_strings_40a9d37ad92ea36d",
           "pool_offset": 104,
           "storage": "zeroed-string-pool"
         }
@@ -18267,13 +18267,13 @@
       "unit": "options.c",
       "section": ".rodata.str1.4",
       "destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-      "bytes": 2498,
-      "sha256": "83767d070fbd5d282df51f6f103b672e74963dc09f3d22492e6a8c95e0813746",
+      "bytes": 2466,
+      "sha256": "c03e9d0b383aa8144481783e0db85e97173f0b17144d13cd2e1876bea329489d",
       "rows": [
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2d4",
-          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2d4",
+          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2ac",
+          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2ac",
           "bytes": 3,
           "bank": "cdata",
           "source_offset": 126588,
@@ -18297,13 +18297,13 @@
           "hash": 1846448950,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 724,
+          "pool_offset": 684,
           "storage": "zeroed-string-pool"
         },
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2d8",
-          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2d8",
+          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2b0",
+          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2b0",
           "bytes": 3,
           "bank": "cdata",
           "source_offset": 82952,
@@ -18327,13 +18327,13 @@
           "hash": 2330612647,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 728,
+          "pool_offset": 688,
           "storage": "zeroed-string-pool"
         },
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2e0",
-          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2e0",
+          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2b8",
+          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2b8",
           "bytes": 3,
           "bank": "rom",
           "source_offset": 9421462,
@@ -18357,13 +18357,13 @@
           "hash": 3017214158,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 736,
+          "pool_offset": 696,
           "storage": "zeroed-string-pool"
         },
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2e4",
-          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2e4",
+          "symbol": "eog_rom_string_e9a9d8b2d00906ec_2bc",
+          "link_name": "eog_rom_string_e9a9d8b2d00906ec_2bc",
           "bytes": 3,
           "bank": "rom",
           "source_offset": 10606643,
@@ -18387,7 +18387,7 @@
           "hash": 277228041,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 740,
+          "pool_offset": 700,
           "storage": "zeroed-string-pool"
         }
       ]

@@ -6,7 +6,8 @@
  * No reassociated projection coefficients are used for actual rendering.
  * Near/behind-camera and uncertain blocks must use the CPU reference. */
 static inline bool native_cpu_room_outside(const float mp[4][4],const float lo[3],const float hi[3],
-        bool framebuffer,float offset,float scale,float aspect,float fog_end=0) {
+        bool framebuffer,float offset,float scale,float aspect,float fog_end=0,
+        float stereo_s=0.f,float stereo_m=0.f) {
     for(unsigned i=0;i<3;i++)if(!(lo[i]<=hi[i]) || !std::isfinite(lo[i]) || !std::isfinite(hi[i]))return false;
     float lower[4],upper[4];
     for(unsigned row=0;row<4;row++) {
@@ -30,8 +31,9 @@ static inline bool native_cpu_room_outside(const float mp[4][4],const float lo[3
         lower[0]-=guard;upper[0]+=guard;
         if(!std::isfinite(lower[0]) || !std::isfinite(upper[0]))return false;
     }
-    for(unsigned row=0;row<2;row++)
-        if(upper[row]<-upper[3] || lower[row]>upper[3])return true;
+    const float x_limit=stereo_s>0.f?(1.f+stereo_s)*upper[3]+stereo_m:upper[3];
+    if(upper[0]<-x_limit || lower[0]>x_limit)return true;
+    if(upper[1]<-upper[3] || lower[1]>upper[3])return true;
     if(lower[2]>upper[3])return true;
     if(fog_end>0 && std::isfinite(fog_end) && lower[2]>fog_end*upper[3])return true;
     return false;

@@ -3,6 +3,7 @@
  * All work happens before the original engine or audio threads start. */
 #include "native_convert.h"
 #include "native_derived.h"
+#include "native_dsp_adpcm.h"
 #include "native_inflate.h"
 #include <limits.h>
 #include <stdint.h>
@@ -445,28 +446,15 @@ struct PcmBuild {
   uint32_t *slots;
   unsigned book_count, count, capacity;
 };
-static int pcm_record(struct PcmBuild *p, unsigned book,
-                      const unsigned char *frame, int16_t history[2]) {
-  unsigned char r[48] = {0};
-  r[0] = (unsigned char)book;
-  r[1] = (unsigned char)(book >> 8);
-  memcpy(r + 2, history, 4);
-  memcpy(r + 6, frame, 9);
-  unsigned slot = hash(2166136261u, r, 15) & 524287u;
-  while (p->slots[slot]) {
-    unsigned char *known = p->records + (p->slots[slot] - 1) * 48;
-    if (!memcmp(known, r, 15)) {
-      memcpy(history, known + 15 + 28, 4);
-      return 1;
-    }
-    slot = (slot + 1) & 524287u;
-  }
-  unsigned predictors = le32(p->books + book * 260) / 32, index = frame[0] & 15,
+static int decode_audio_frame(const unsigned char *book_data,
+                              const unsigned char *frame,
+                              const int16_t history[2], int16_t output[16]) {
+  unsigned predictors = le32(book_data) / 32, index = frame[0] & 15,
            shift = frame[0] >> 4;
   if (index >= predictors)
     return 0;
-  const unsigned char *coeff = p->books + book * 260 + 4 + index * 32;
-  int16_t table[16], output[16];
+  const unsigned char *coeff = book_data + 4 + index * 32;
+  int16_t table[16];
   for (unsigned i = 0; i < 16; i++)
     memcpy(table + i, coeff + 2 * i, 2);
   for (unsigned half = 0; half < 2; half++) {
@@ -492,6 +480,28 @@ static int pcm_record(struct PcmBuild *p, unsigned book,
                                                        : value);
     }
   }
+  return 1;
+}
+
+static int pcm_record(struct PcmBuild *p, unsigned book,
+                      const unsigned char *frame, int16_t history[2]) {
+  unsigned char r[48] = {0};
+  r[0] = (unsigned char)book;
+  r[1] = (unsigned char)(book >> 8);
+  memcpy(r + 2, history, 4);
+  memcpy(r + 6, frame, 9);
+  unsigned slot = hash(2166136261u, r, 15) & 524287u;
+  while (p->slots[slot]) {
+    unsigned char *known = p->records + (p->slots[slot] - 1) * 48;
+    if (!memcmp(known, r, 15)) {
+      memcpy(history, known + 15 + 28, 4);
+      return 1;
+    }
+    slot = (slot + 1) & 524287u;
+  }
+  int16_t output[16];
+  if (!decode_audio_frame(p->books + book * 260, frame, history, output))
+    return 0;
   memcpy(r + 15, output, 32);
   history[0] = output[14];
   history[1] = output[15];
@@ -514,14 +524,76 @@ static int pcm_record(struct PcmBuild *p, unsigned book,
 static int pcm_compare(const void *a, const void *b) {
   return memcmp(a, b, 15);
 }
-static int pcm_convert(FILE *rom, const char *target,
-                       NativeConvertProgress cb) {
+/* Build each stream independently. Loop state contains the authored start
+ * frame, so resume N64 decoding one frame later and skip its leading samples.
+ * Only one wave of decoded PCM is live at a time. */
+struct DspBuild {
+  unsigned char *body;
+  unsigned used, rows;
+  uint32_t reference_hash;
+};
+static int dsp_wave(struct DspBuild *d, unsigned address, unsigned wave,
+                    const unsigned char *book, const unsigned char *data,
+                    unsigned length, const unsigned char *loop) {
+  unsigned n = length / 9 * 16;
+  if (!n || n > 1000000 || d->rows >= DSP_BANK_ROWS)
+    return 0;
+  DirectRow r = {
+      .address = address, .wave = wave, .samples = n, .offset = d->used};
+  if (loop && be32(loop + 8)) {
+    r.start = be32(loop);
+    r.end = be32(loop + 4);
+    r.repeats = be32(loop + 8);
+    if (r.start >= r.end || r.end > n || r.repeats != UINT32_MAX)
+      return 0;
+  }
+  r.loop_offset = r.offset + NATIVE_DSP_BYTES(n);
+  unsigned end = r.loop_offset + NATIVE_DSP_BYTES(r.end - r.start);
+  unsigned table = DSP_BANK_ROWS * sizeof r;
+  if (end > DSP_BANK_LIMIT - table)
+    return 0;
+  int16_t *pcm = malloc(n * sizeof(*pcm));
+  if (!pcm)
+    return 0;
+  for (unsigned pass = 0; pass <= (r.repeats != 0); pass++) {
+    unsigned first = pass ? r.start / 16 + 1 : 0;
+    if (pass)
+      for (unsigned j = 0; j < 16; j++)
+        pcm[(first - 1) * 16 + j] = (int16_t)be16(loop + 12 + 2 * j);
+    const int16_t zero[2] = {0};
+    for (unsigned i = first; i < n / 16; i++) {
+      int16_t *out = pcm + i * 16;
+      if (!decode_audio_frame(book, data + i * 9, i ? out - 2 : zero, out)) {
+        free(pcm);
+        return 0;
+      }
+    }
+    const int16_t *src = pcm + (pass ? r.start : 0);
+    unsigned samples = pass ? r.end - r.start : n;
+    native_dsp_encode(src, samples,
+                      d->body + table + (pass ? r.loop_offset : r.offset));
+    d->reference_hash = hash(d->reference_hash, src, 2 * samples);
+  }
+  free(pcm);
+  memcpy(d->body + d->rows * sizeof r, &r, sizeof r);
+  d->rows++;
+  d->used = end;
+  return 1;
+}
+
+static int audio_convert(FILE *rom, const char *target,
+                         NativeConvertProgress cb, int dsp) {
   struct PcmBuild p = {0};
-  p.books = calloc(1024, 260);
-  p.slots = calloc(524288, 4);
+  struct DspBuild d = {.reference_hash = 2166136261u};
+  if (dsp)
+    d.body = malloc(DSP_BANK_LIMIT);
+  else {
+    p.books = calloc(1024, 260);
+    p.slots = calloc(524288, 4);
+  }
   int ok = 0;
   FILE *out = NULL;
-  if (!p.books || !p.slots)
+  if (dsp ? !d.body : (!p.books || !p.slots))
     goto done;
   const unsigned starts[] = {0x2ebde0, 0x3b4450}, ends[] = {0x2f19a0, 0x3b87f0};
   for (unsigned b = 0; b < 2; b++) {
@@ -558,8 +630,11 @@ static int pcm_convert(FILE *rom, const char *target,
     }
     for (unsigned wave = 0; wave < size; wave++)
       if (seen[wave]) {
-        if (!update(cb, b ? "Decoding music samples" : "Decoding sound effects",
-                    wave, size)) {
+        if (!(dsp ? update(cb, "Encoding DSP audio", d.rows, DSP_BANK_ROWS)
+                  : update(cb,
+                           b ? "Decoding music samples"
+                             : "Decoding sound effects",
+                           wave, size))) {
           free(bank);
           free(seen);
           goto done;
@@ -583,16 +658,18 @@ static int pcm_convert(FILE *rom, const char *target,
           book[5 + 2 * i] = (unsigned char)(val >> 8);
         }
         unsigned id = 0;
-        while (id < p.book_count && memcmp(p.books + id * 260, book, 260))
-          id++;
-        if (id == p.book_count) {
-          if (id == 1024) {
-            free(bank);
-            free(seen);
-            goto done;
+        if (!dsp) {
+          while (id < p.book_count && memcmp(p.books + id * 260, book, 260))
+            id++;
+          if (id == p.book_count) {
+            if (id == 1024) {
+              free(bank);
+              free(seen);
+              goto done;
+            }
+            memcpy(p.books + id * 260, book, 260);
+            p.book_count++;
           }
-          memcpy(p.books + id * 260, book, 260);
-          p.book_count++;
         }
         unsigned char *data = malloc(length ? length : 1);
         if (!data) {
@@ -608,6 +685,17 @@ static int pcm_convert(FILE *rom, const char *target,
           goto done;
         }
         unsigned loop = be32(bank + wave + 12);
+        if (dsp) {
+          int encoded = dsp_wave(&d, ends[b] + base, wave, book, data, length,
+                                 loop ? bank + loop : NULL);
+          free(data);
+          if (!encoded) {
+            free(bank);
+            free(seen);
+            goto done;
+          }
+          continue;
+        }
         for (unsigned pass = 0; pass < 2; pass++) {
           int16_t history[2] = {0, 0};
           unsigned first = 0;
@@ -646,6 +734,22 @@ static int pcm_convert(FILE *rom, const char *target,
     free(bank);
     free(seen);
   }
+  if (dsp) {
+    if (d.rows != DSP_BANK_ROWS ||
+        !update(cb, "Encoding DSP audio", d.rows, DSP_BANK_ROWS))
+      goto done;
+    unsigned bytes = d.rows * sizeof(DirectRow) + d.used;
+    unsigned char hdr[DSP_BANK_HEADER] = {0};
+    memcpy(hdr, "EOGDSP01", 8);
+    put32(hdr + 8, d.rows);
+    put32(hdr + 12, bytes);
+    put32(hdr + 16, hash(2166136261u, d.body, bytes));
+    put32(hdr + 20, d.reference_hash);
+    out = fopen(target, "wb");
+    ok = out && fwrite(hdr, 1, sizeof hdr, out) == sizeof hdr &&
+         fwrite(d.body, 1, bytes, out) == bytes;
+    goto done;
+  }
   if (!update(cb, "Saving decoded audio", p.count, p.count))
     goto done;
   qsort(p.records, p.count, 48, pcm_compare);
@@ -668,6 +772,7 @@ static int pcm_convert(FILE *rom, const char *target,
 done:
   if (out && fclose(out))
     ok = 0;
+  free(d.body);
   free(p.books);
   free(p.records);
   free(p.slots);
@@ -769,7 +874,7 @@ int native_convert_ensure(const char *dir, NativeConvertProgress cb) {
     return 0;
   }
   int ok = (game || game_convert(rom, datpath, cb)) &&
-           (pcm || pcm_convert(rom, pcmpath, cb));
+           (pcm || audio_convert(rom, pcmpath, cb, 0));
   fclose(rom);
   render_progress = cb;
   if (ok && !render)
@@ -788,4 +893,70 @@ int native_convert_ensure(const char *dir, NativeConvertProgress cb) {
     return 0;
   }
   return update(cb, "Assets ready", 1, 1);
+}
+
+/* Re-authenticate the normalized cartridge before following bank offsets,
+ * including upgrades with no source ROM left on the card. */
+static int dsp_cancelled;
+static NativeConvertProgress dsp_progress;
+static int dsp_update(const char *stage, unsigned done, unsigned total) {
+  if (dsp_progress && !dsp_progress(stage, done, total))
+    dsp_cancelled = 1;
+  return !dsp_cancelled;
+}
+int native_convert_dsp(const char *dir, NativeConvertProgress cb) {
+  char cart[512], target[512], tmp[512];
+  if (!dir || !path(cart, dir, "native-cart.bin") ||
+      !path(target, dir, "native-audio.dsp") ||
+      !path(tmp, dir, "native-audio.dsp.tmp"))
+    return 0;
+  FILE *f = fopen(target, "rb");
+  if (f) {
+    unsigned char header[DSP_BANK_HEADER];
+    int ok = fread(header, 1, sizeof header, f) == sizeof header &&
+             !memcmp(header, "EOGDSP01", 8) &&
+             le32(header + 8) == DSP_BANK_ROWS &&
+             le32(header + 12) <= DSP_BANK_LIMIT &&
+             le32(header + 12) > DSP_BANK_ROWS * sizeof(DirectRow);
+    unsigned h = 2166136261u, n = 0;
+    while (ok && n < le32(header + 12)) {
+      unsigned chunk = le32(header + 12) - n;
+      if (chunk > CONVERT_IO_BYTES)
+        chunk = CONVERT_IO_BYTES;
+      ok = fread(convert_io, 1, chunk, f) == chunk;
+      if (ok)
+        h = hash(h, convert_io, chunk);
+      n += chunk;
+    }
+    ok = ok && h == le32(header + 16) && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (ok)
+      return 1;
+  }
+  f = fopen(cart, "rb");
+  if (!f)
+    return 0;
+  dsp_progress = cb;
+  dsp_cancelled = 0;
+  struct Sha sha = {
+      {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u},
+      0,
+      0,
+      {0}};
+  int ok = 1;
+  for (unsigned at = 0; ok && at < 0xc00000u; at += CONVERT_IO_BYTES) {
+    ok = update(dsp_update, "Checking DSP source", at, 0xc00000u) &&
+         fread(convert_io, 1, CONVERT_IO_BYTES, f) == CONVERT_IO_BYTES;
+    if (ok)
+      sha_feed(&sha, convert_io, CONVERT_IO_BYTES);
+  }
+  ok = ok && fgetc(f) == EOF && !ferror(f) && sha_finish(&sha) &&
+       audio_convert(f, tmp, dsp_update, 1);
+  fclose(f);
+  dsp_progress = NULL;
+  if (ok)
+    ok = commit(dir, "native-audio.dsp.tmp", "native-audio.dsp");
+  if (!ok)
+    remove(tmp);
+  return dsp_cancelled ? -1 : ok;
 }

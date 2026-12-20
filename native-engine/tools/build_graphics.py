@@ -12,9 +12,9 @@ from native_fixture import canonical_rom, fnv
 
 
 def graphics_objects():
-    arch=['-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mtp=soft']
+    arch=['-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mtp=soft','-fno-math-errno']
     out=build.BUILD/'graphics';out.mkdir(exist_ok=True)
-    for name in ('native_clip','native_world'):
+    for name in ('native_clip','native_world','native_world_lit'):
         shader=out/(name+'.shbin')
         build_probe.run(['/opt/devkitpro/tools/bin/picasso','-o',shader,build.TARGET/('src/'+name+'.v.pica')])
         data=shader.read_bytes()
@@ -23,7 +23,8 @@ def graphics_objects():
     for name in ('graphics_scene.c','gfx_native.cpp','gfx_pica.cpp','display_3ds.c','pica_inputs.cpp','native_room.c','native_motion.c','baseline_options.c'):
         obj=out/(name+'.o');cpp=name.endswith('.cpp')
         if name in ('gfx_pica.cpp','display_3ds.c','pica_inputs.cpp'):
-            flags=[*arch,'-std=gnu++20' if cpp else '-std=gnu11','-O2',*(['-fno-rtti','-fno-exceptions'] if cpp else []),'-Wall','-Wextra','-Werror','-D__3DS__',
+            opt='-O3' if name in ('gfx_pica.cpp','pica_inputs.cpp') else '-O2'
+            flags=[*arch,'-std=gnu++20' if cpp else '-std=gnu11',opt,*(['-fno-rtti','-fno-exceptions'] if cpp else []),'-Wall','-Wextra','-Werror','-D__3DS__',
                    '-I'+str(build.TARGET/'include'),'-I'+str(out),'-I'+str(build.UP/'port/fast3d'),'-I/opt/devkitpro/libctru/include']
         else:
             flags=build_probe.engine_args()

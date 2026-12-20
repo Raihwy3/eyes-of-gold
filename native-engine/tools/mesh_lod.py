@@ -63,27 +63,30 @@ extern "C" void native_pica_texture_lod(unsigned) __attribute__((weak));
     static const bool native_disable_mesh_lod=getenv("EOG_DISABLE_MESH_LOD")!=nullptr;
     if(native_lod_world_scale>0 && native_lod_strength>0) {
         float nearest=1.e30f;
-        for(unsigned i=0;i<entry.count;i++) {
-            const auto &t=entry.triangles[i];
-            nearest=std::min(nearest,std::min(rsp.loaded_vertices[t.a].w,std::min(rsp.loaded_vertices[t.b].w,rsp.loaded_vertices[t.c].w)));
-        }
+        for(uint32_t bits=vertex_mask;bits;bits&=bits-1)
+            nearest=std::min(nearest,rsp.loaded_vertices[__builtin_ctz(bits)].w);
         tier=native_detail_tier(nearest/native_lod_world_scale,native_lod_strength);
     }
     native_set_texture_lod(tier);
     const NativeMeshLod::Triangle *triangles=entry.triangles;unsigned triangle_count=entry.count;
-    bool one_matrix=true,visible=false;
-    unsigned matrix_tag=entry.count?native_lod_matrix_tags[entry.triangles[0].a]:0;
-    if(tier && !native_disable_mesh_lod && !native_baked_packet)for(unsigned i=0;i<entry.count;i++) {
-        const auto &t=entry.triangles[i];
-        one_matrix=one_matrix && native_lod_matrix_tags[t.a]==matrix_tag && native_lod_matrix_tags[t.b]==matrix_tag && native_lod_matrix_tags[t.c]==matrix_tag;
-        const auto &a=rsp.loaded_vertices[t.a],&b=rsp.loaded_vertices[t.b],&c=rsp.loaded_vertices[t.c];
-        bool hidden=(a.clip_rej & b.clip_rej & c.clip_rej)!=0;
-        if(native_distance_fog_active){float end=native_distance_fog.end_ndc;hidden=hidden || (end*a.w<=a.z && end*b.w<=b.z && end*c.w<=c.z);}
-        visible=visible || !hidden;
-    }
-    if(tier && !native_baked_packet && one_matrix && visible && !native_disable_mesh_lod && !(rsp.geometry_mode & G_TEXTURE_GEN) && (rdp.other_mode_l & Z_UPD) &&
+    if(tier && !native_baked_packet && !native_disable_mesh_lod && vertex_mask &&
+       !(rsp.geometry_mode & G_TEXTURE_GEN) && (rdp.other_mode_l & Z_UPD) &&
        (rdp.other_mode_l & ZMODE_DEC)!=ZMODE_DEC && !(rdp.other_mode_l & CVG_X_ALPHA)) {
-        if(const auto *lod=native_mesh_lod.get(entry.triangles,entry.count,native_lod_inputs,native_lod_available,native_scenery_kind==1)) {
+        // Every referenced slot must use the same transform, even if the
+        // first triangle is visible. Check each distinct slot only once.
+        unsigned matrix_tag=native_lod_matrix_tags[__builtin_ctz(vertex_mask)];
+        bool one_matrix=true,visible=false;
+        for(uint32_t bits=vertex_mask&(vertex_mask-1);bits;bits&=bits-1) {
+            if(native_lod_matrix_tags[__builtin_ctz(bits)]!=matrix_tag){one_matrix=false;break;}
+        }
+        if(one_matrix)for(unsigned i=0;i<entry.count;i++) {
+            const auto &t=entry.triangles[i];
+            const auto &a=rsp.loaded_vertices[t.a],&b=rsp.loaded_vertices[t.b],&c=rsp.loaded_vertices[t.c];
+            bool hidden=(a.clip_rej & b.clip_rej & c.clip_rej)!=0;
+            if(native_distance_fog_active){float end=native_distance_fog.end_ndc;hidden=hidden || (end*a.w<=a.z && end*b.w<=b.z && end*c.w<=c.z);}
+            if(!hidden){visible=true;break;}
+        }
+        if(visible)if(const auto *lod=native_mesh_lod.get(entry.triangles,entry.count,native_lod_inputs,native_lod_available,native_scenery_kind==1)) {
             triangles=lod->triangles[tier];triangle_count=lod->count[tier];
         }
     }

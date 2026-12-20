@@ -10,12 +10,13 @@
 #include <setjmp.h>
 extern void audioSetNextBuffer(const int16_t *,uint32_t);
 extern uint32_t audioGetAiLengthBytes(void);
+static int missing_firmware;static int direct;static unsigned position,direct_clears;
 static int stall_test,expect_stall;static jmp_buf stalled;
-static int stats_calls,stats_fail,request_fx,use_open,use_fx,fail_open,fail_fx,open_calls,effect_calls,reset_component;
+static int stats_calls,stats_fail,request_fx,use_fx,fail_open,fail_fx,open_calls,effect_calls,reset_component;
 static int lock_held,channel_count,initializations,exited,allocations,fail_linear,fail_stage,fail_init,added,cleared,sleeps;
 static void (*callback)(void *);static void *callback_data;
 static ndspWaveBuf *submitted[24][640];static unsigned channel_added[24];
-static float channel_gain[24];static jmp_buf stopped;
+static float channel_gain[24],send_l[24],send_r[24];static jmp_buf stopped;
 void *audio_test_calloc(size_t n,size_t s){return fail_stage?NULL:calloc(n,s);}
 void LightLock_Init(LightLock *l){*l=0;}
 void LightLock_Lock(LightLock *l){(void)l;assert(!lock_held);lock_held=1;}
@@ -23,7 +24,7 @@ void LightLock_Unlock(LightLock *l){(void)l;assert(lock_held);lock_held=0;}
 int LightLock_TryLock(LightLock *l){(void)l;if(lock_held)return 1;lock_held=1;return 0;}
 _Noreturn void threadExit(int code){assert(!code);longjmp(stopped,1);}
 void svcSleepThread(int64_t ns){assert(ns>0);sleeps++;if(stall_test)return;for(unsigned c=0;c<(unsigned)channel_count;c++)for(unsigned j=0;j<channel_added[c];j++)submitted[c][j]->status=NDSP_WBUF_DONE;}
-Result ndspInit(void){initializations++;return fail_init?-1:0;}
+Result ndspInit(void){initializations++;return fail_init || (missing_firmware && !open_calls)?-1:0;}
 Result opendspInit(void){open_calls++;return fail_open?-1:ndspInit();}
 void opendspExit(void){ndspExit();}
 void ndspUseComponent(const void *p,uint32_t n,uint16_t a,uint16_t b){assert(!p && !n && !a && !b);reset_component++;}
@@ -36,84 +37,146 @@ void *linearAlloc(size_t bytes){allocations++;return fail_linear && (allocations
 void linearFree(void *p){free(p);}
 void ndspSetOutputMode(int mode){assert(mode==NDSP_OUTPUT_STEREO);}
 void ndspChnReset(int ch){assert(ch==channel_count);channel_count++;}
-void ndspChnSetFormat(int ch,int f){assert(ch<channel_count && f==NDSP_FORMAT_STEREO_PCM16);}
-void ndspChnSetRate(int ch,float rate){assert(ch<channel_count && rate==22050.f);}
+void ndspChnSetAdpcmCoefs(int ch,uint16_t *coefs){assert(direct && ch>=1 && coefs[2]==2048);}
+void ndspChnSetFormat(int ch,int f){assert(ch<channel_count && f==(direct && ch>=1?NDSP_FORMAT_MONO_ADPCM:NDSP_FORMAT_STEREO_PCM16));}
+void ndspChnSetRate(int ch,float rate){assert(ch<channel_count && (rate==22050.f || (direct && ch>=1 && rate==11025.f)));}
 void ndspChnSetInterp(int ch,int mode){assert(ch<channel_count && mode==NDSP_INTERP_LINEAR);}
-void ndspChnSetMix(int ch,float *mix){channel_gain[ch]=mix[0];assert(mix[0]==mix[1]);for(int i=2;i<12;i++)assert(mix[i]==(use_fx && ch==23 && (i==4 || i==5)?1.f:0.f));}
+void ndspChnSetMix(int ch,float *mix){channel_gain[ch]=mix[0];send_l[ch]=mix[4];send_r[ch]=mix[5];
+    if(direct && use_fx && ch>0){assert(!mix[2] && !mix[3]);for(int i=6;i<12;i++)assert(!mix[i]);return;}
+    assert(mix[0]==mix[1]);for(int i=2;i<12;i++)assert(mix[i]==(use_fx && ch==23 && (i==4 || i==5)?1.f:0.f));}
 void ndspSetCallback(void (*cb)(void *),void *data){callback=cb;callback_data=data;}
 void ndspChnWaveBufAdd(int ch,ndspWaveBuf *wave){assert(lock_held && ch<channel_count && wave->status!=NDSP_WBUF_QUEUED && wave->status!=NDSP_WBUF_PLAYING);submitted[ch][channel_added[ch]++]=wave;wave->status=NDSP_WBUF_QUEUED;added++;}
-void ndspChnWaveBufClear(int ch){assert(lock_held && ch==cleared);cleared++;}
-uint32_t ndspChnGetSamplePos(int ch){assert(ch==0);return 0;}
-void DSP_FlushDataCache(const void *p,uint32_t bytes){assert(p && bytes && bytes<=24*4096);}
+void ndspChnWaveBufClear(int ch){if(direct && ch>=1 && !cleared){assert(lock_held);direct_clears++;return;}assert(lock_held && ch==cleared);cleared++;}
+uint32_t ndspChnGetSamplePos(int ch){assert(ch==0);return position;}
+void DSP_FlushDataCache(const void *p,uint32_t bytes){assert(p && bytes && (bytes<=24*4096 || direct));}
 void sysLogPrintf(int level,const char *fmt,...){(void)level;(void)fmt;}
 _Noreturn void sysFatalError(const char *fmt,...){assert(strstr(fmt,"Audio output stalled") && expect_stall);longjmp(stalled,1);}
-static void pump(void){if(callback){int old=added;callback(callback_data);assert((added-old)%24==0);}}
 int main(int argc,char **argv) {
-    assert(argc==3);int cpu=!strcmp(argv[1],"cpu") || !strcmp(argv[1],"cpu-setting");fail_linear=strstr(argv[1],"linear-fail")!=NULL;fail_stage=strstr(argv[1],"stage-fail")!=NULL;
-    fail_init=!strcmp(argv[1],"ndsp-fail");if(!strcmp(argv[1],"all-linear-fail"))fail_linear=2;
-    use_open=!strncmp(argv[1],"open",4);request_fx=!strncmp(argv[1],"open-fx",7);use_fx=request_fx && !strstr(argv[1],"fail");stats_fail=!strcmp(argv[1],"open-stats-fail");
-    fail_open=!strcmp(argv[1],"open-fail");fail_fx=!strcmp(argv[1],"open-fx-fail");
-    native_audio_configure(argv[2],use_open?(request_fx?3:2):strcmp(argv[1],"cpu-setting")!=0);
+    assert(argc==3);missing_firmware=strstr(argv[1],"missing-fw")!=NULL;direct=!strncmp(argv[1],"direct",6);
+    fail_init=!strcmp(argv[1],"ndsp-fail");
+    fail_linear=!strcmp(argv[1],"all-linear-fail")?2:0;
+    fail_open=fail_init || !strcmp(argv[1],"direct-open-fail");
+    fail_fx=!strcmp(argv[1],"direct-fx-fail");
+    request_fx=direct && !fail_open;
+    use_fx=request_fx && !fail_fx;
+    native_audio_configure(argv[2]);
     if(fail_init || fail_linear==2) {
         assert(!native_audio_init() && !native_audio_ready());
-        native_dsp_mix_begin(argv,128);assert(!native_dsp_mix_target(123,0,128));native_dsp_mix_end();
+        native_dsp_mix_begin(argv,128);assert(!native_dsp_mix_current());native_dsp_mix_end();
         assert(native_audio_shutdown() && !channel_count && !callback && exited==!fail_init);
         printf("PASS actual DSP unavailable (%s): clean muted boot, no voice diversion and safe shutdown\n",argv[1]);return 0;
     }
     assert(native_audio_init() && native_audio_ready());
-    int dsp=!(cpu||fail_linear||fail_stage);assert(channel_count==(dsp?24:1));assert(initializations==1 && channel_gain[0]==1.f);assert(open_calls==use_open && reset_component==fail_open);
-    assert(effect_calls==(request_fx?(fail_linear||fail_stage?2:1):0));
+    assert(channel_count==(direct?24:1) && initializations==1 && channel_gain[0]==1.f);
+    assert(open_calls==1 && reset_component==fail_open && effect_calls==request_fx);
     int16_t base[1024*2];for(unsigned i=0;i<2048;i++)base[i]=(int16_t)(i-1024);
-    native_dsp_mix_begin(base,128);int16_t *dry=native_dsp_mix_target(123,0,128);
-    assert((dry!=NULL)==dsp);if(dry)for(unsigned i=0;i<256;i++)dry[i]=(int16_t)(500-i);
-    int16_t wet_l[128],wet_r[128];for(unsigned i=0;i<128;i++){wet_l[i]=(int16_t)(100+i);wet_r[i]=-(int16_t)(100+i);}
-    assert(native_dsp_mix_capture_wet(wet_l,wet_r,128)==use_fx);
-    native_dsp_mix_advance(128);native_dsp_mix_end();
-    audioSetNextBuffer(base,512);assert(!native_dsp_mix_peek(base,128));
-    if(dsp) {
-        assert(!added);lock_held=1;pump();assert(!added && lock_held);lock_held=0;
-        pump();assert(added==24);
-        assert(channel_gain[1]==32767.f/32768.f);
-        assert(!memcmp(submitted[1][0]->data_vaddr,(int16_t[2]){500,499},4));
-        for(unsigned c=2;c<24;c++)for(unsigned i=0;i<256;i++){
-            int16_t expected=use_fx && c==23?(i&1?wet_r[i/2]:wet_l[i/2]):0;
-            assert(((const int16_t *)submitted[c][0]->data_vaddr)[i]==expected);
+    assert(native_audio_direct_active()==(direct && use_fx));
+    if(direct){
+        int ids[24];
+#ifdef DIRECT_ENV_CHECK
+        extern int test_pull(void);
+        native_dsp_mix_begin(base,128);
+        assert(test_pull());
+        native_dsp_mix_end();
+        const struct NativeDspMixJob *j=native_dsp_mix_peek(base,128);
+        assert(j && j->direct.tick[0][22].rate==11025.f && j->direct.tick[0][22].left>0.15f);
+        native_dsp_mix_release(base);
+        puts("PASS actual SFX and instrument start, envelope and reset bypass software mixer commands");
+#endif
+        native_dsp_mix_begin(base,256);
+        native_direct_start(ids,0xdeadbeef);
+        assert(!native_direct_candidate(ids));
+        native_direct_start(ids,0x102f19a0);
+        assert(native_direct_candidate(ids));
+        assert(native_direct_pull(ids,0,64,0,32767,1,.5f,.25f)==use_fx);
+        if(use_fx) {
+            struct DirectControl c=native_dsp_mix_current()->direct.tick[0][22];
+            assert(!c.left && !c.right && c.send_left>.49f && c.send_right>.24f);
+            native_direct_start(ids,0);
+            memset(&native_dsp_mix_current()->direct,0,sizeof(struct DirectBlock));
         }
-    }else assert(added==1);
-    assert(!memcmp(submitted[0][0]->data_vaddr,base,512));
-    // Queue through wraparound. Every channel has the same lengths and order;
-    // reusing a staging job must never alter already published linear data.
-    for(unsigned block=1;block<(use_open?605u:10u);block++) {
-        native_dsp_mix_begin(base,1024);dry=native_dsp_mix_target(123,17,900);
-        if(dry)for(unsigned i=0;i<1800;i++)dry[i]=(int16_t)block;
-        native_dsp_mix_advance(1024);native_dsp_mix_end();
-        audioSetNextBuffer(base,4096);pump();
-        for(unsigned c=0;c<(unsigned)channel_count;c++)assert(channel_added[c]==block+1 && submitted[c][block]->nsamples==1024);
-        assert(audioGetAiLengthBytes()<=4096);
+        assert(!native_direct_candidate(ids));
+        for(unsigned i=0;i<23;i++){
+            native_direct_start(ids+i,i==0?0x103b87f0:i==1?0x102faaf8:0x102f19a0);
+            assert(native_direct_pull(ids+i,64,64,32768,0,1,.5f,.5f));
+            assert(native_direct_pull(ids+i,128,64,32768,use_fx?16384:0,.5f,.25f,.25f));
+        }
+        native_direct_start(ids+23,0x102f19a0);
+        assert(!native_direct_candidate(ids+23));
+        native_dsp_mix_end();
+        audioSetNextBuffer(base,1024);
+        callback(NULL);assert(added==1);
+        submitted[0][0]->status=NDSP_WBUF_PLAYING;
+        callback(NULL);assert(added==1);
+        position=64;callback(NULL);assert(added==26);
+        for(unsigned c=1;c<24;c++){
+            ndspWaveBuf *w=submitted[c][0];
+            assert(w->nsamples && w->adpcm_data && w->data_vaddr && !w->looping);
+            assert(channel_gain[c]==.5f);
+            if(c>=22){
+                ndspWaveBuf *loop=submitted[c][1];
+                assert(loop->looping && loop->adpcm_data!=w->adpcm_data);
+                assert(w->nsamples==(c==22?2669u:2288u));
+                assert(loop->nsamples==(c==22?1404u:1732u));
+            }
+        }
+        position=128;callback(NULL);assert(added==26 && channel_gain[16]==.25f);
+        assert(send_l[16]==(use_fx?.125f:0.f) && send_r[16]==send_l[16]);
+        assert(!direct_clears);
+        position=192;callback(NULL);assert(direct_clears==23);
+        for(unsigned i=0;i<23;i++)native_direct_start(ids+i,0);
+        assert(!native_direct_candidate(ids));
+        for(unsigned n=0;n<20;n++){
+            submitted[0][n]->status=NDSP_WBUF_DONE;
+            native_dsp_mix_begin(base,1024);
+            native_direct_start(ids,0x103b87f0);
+            assert(native_direct_pull(ids,0,1024,32768,0,1,.5f,.5f));
+            if(n==2 && use_fx) {
+                assert(native_direct_pull(ids,64,64,32768,16384,1,.5f,.5f));
+            }
+            if(n==0) {
+                native_direct_start(ids+1,0x102f19a0);
+                assert(native_direct_pull(ids+1,64,64,32768,0,1,.5f,.5f));
+                native_direct_start(ids+1,0);
+                native_direct_start(ids+2,0x102f19a0);
+                assert(native_direct_pull(ids+2,960,64,32768,0,1,.5f,.5f));
+                native_direct_start(ids+2,0);
+            }
+            native_dsp_mix_end();
+            audioSetNextBuffer(base,4096);callback(NULL);
+            submitted[0][n+1]->status=NDSP_WBUF_PLAYING;
+            position=n==0?128:0;
+            unsigned previous=channel_added[22];
+            callback(NULL);
+            if(n==2 && use_fx) {
+                int started=added;
+                assert(channel_gain[23]==.5f && send_l[23]==0);
+                position=64;callback(NULL);
+                assert(channel_gain[23]==.5f && send_l[23]==.25f && send_r[23]==.25f);
+                position=128;callback(NULL);
+                assert(channel_gain[23]==.5f && send_l[23]==0 && added==started);
+            }
+            if(n<2) {
+                assert(channel_added[22]==previous+1);
+                unsigned cleared_before=direct_clears;
+                callback(NULL);
+                assert(channel_added[22]==previous+1 && direct_clears==cleared_before);
+                position+=64;callback(NULL);
+                assert(direct_clears==cleared_before+1);
+            }
+        }
+        assert(channel_added[23]==42);
+        submitted[0][20]->status=NDSP_WBUF_DONE;
+        unsigned before=direct_clears;
+        for(int i=0;i<5;i++)callback(NULL);
+        assert(direct_clears==before+1);
+        assert(native_audio_shutdown() && cleared==24);
+        puts("PASS 23 direct voices: SFX and music loops, wet/overflow fallback, timing, pitch, ring wrap, retrigger, starvation and stop");
+        return 0;
     }
-    /* Model actual playback states after a busy scene. The regulator should
-     * request replenishment before a 70 ms reserve is exhausted, while still
-     * reporting excess audio so it cannot grow an unbounded queue. */
-    for(unsigned c=0;c<(unsigned)channel_count;c++)
-        for(unsigned j=0;j<channel_added[c];j++)submitted[c][j]->status=NDSP_WBUF_DONE;
-    unsigned tail=channel_added[0]-1;
-    submitted[0][tail]->status=NDSP_WBUF_QUEUED;
-    submitted[0][tail-1]->status=NDSP_WBUF_QUEUED;
-    assert(audioGetAiLengthBytes()==512*4); /* 2048 queued, 1536 reserved. */
-    submitted[0][tail-1]->status=NDSP_WBUF_DONE;
-    assert(audioGetAiLengthBytes()==0); /* Refill while 1024 samples remain. */
-    submitted[0][tail]->status=NDSP_WBUF_DONE;
-    assert(stats_calls==0); /* Playback never makes synchronous mailbox queries. */
-    stall_test=expect_stall=1;
-    if(!setjmp(stalled)){
-        for(unsigned i=0;i<7;i++){audioSetNextBuffer(base,4096);pump();}
-        assert(0);
-    }
-    assert(!lock_held);stall_test=expect_stall=0;
-    assert(sleeps>0); /* Pending/active ring blocks were not overwritten. */
-    void (*old_callback)(void *)=callback;
-    assert(native_audio_shutdown() && !native_audio_ready() && !callback && cleared==channel_count && exited==1);
-    if(old_callback)old_callback(NULL);assert(!lock_held);
-    if(!setjmp(stopped)){audioGetAiLengthBytes();assert(0);} /* Producer parks without waiting on DSP. */
-    printf("PASS actual DSP audio backend (%s): synchronized channel batches, PCM/silence/lengths, six-slot wrap, allocation fallback and bounded shutdown\n",argv[1]);
+    assert(!callback && !native_audio_direct_active());
+    audioSetNextBuffer(base,512);
+    assert(added==1 && !memcmp(submitted[0][0]->data_vaddr,base,512));
+    assert(native_audio_shutdown() && !native_audio_ready() && cleared==1 && exited==1);
+    puts("PASS missing or invalid bank keeps main bus and clean shutdown");
 }

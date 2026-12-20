@@ -84,7 +84,7 @@ def main():
             import original_string_plan
             original_string_plan.patch_object(original_unit,obj)
         objects.append(obj)
-    arch=['-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mtp=soft']
+    arch=['-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mtp=soft','-fno-math-errno']
     platform=out/'platform.o'
     build_probe.run([build.CC,*arch,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-D__3DS__',
          '-I'+str(build.TARGET/'include'),'-I'+str(build.BUILD/'include'),'-I/opt/devkitpro/libctru/include',
@@ -92,12 +92,12 @@ def main():
     import opendsp_deps
     opendsp_library=opendsp_deps.library()
     audio=out/'audio_3ds.o'
-    build_probe.run([build.CC,*arch,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-D__3DS__',
+    build_probe.run([build.CC,*arch,'-std=gnu11','-O3','-Wall','-Wextra','-Werror','-D__3DS__',
          '-I'+str(build.TARGET/'include'),'-I'+str(opendsp_deps.include()),'-I/opt/devkitpro/libctru/include',
          '-c',build.TARGET/'src/audio_3ds.c','-o',audio])
     # These support objects used to come from the last diagnostic build, which
     # could silently leave gameplay linked against stale implementations.
-    for name in ('native_ram.c','native_cart.c','game_memory.c','native_convert.c','native_rom_data.c'):
+    for name in ('native_ram.c','native_cart.c','game_memory.c','native_convert.c','native_dsp_adpcm.c','native_rom_data.c'):
         obj=out/(name+'.o')
         build_probe.run([build.CC,*arch,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-D__3DS__',
                          '-I'+str(build.TARGET/'include'),'-I'+str(build.BUILD/'include'),'-Wno-misleading-indentation','-c',build.TARGET/'src'/name,'-o',obj])

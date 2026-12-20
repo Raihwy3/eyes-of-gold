@@ -50,8 +50,10 @@ static void game_entry(void *unused) {
 int native_game_start(const char *directory) {
   native_settings_init(directory);
   int reference_background=native_reference_background_enabled(directory);
+  int reference_forced=native_reference_background_requested(directory);
   native_graphics_reference_background(reference_background);
-  sysLogPrintf(2,"Background geometry: %s",reference_background?"CPU transforms (default)":"experimental GPU transforms (gpu-background.flag)");
+  native_graphics_reference_background_forced(reference_forced);
+  sysLogPrintf(2,"Background geometry: %s",reference_forced?"CPU transforms (reference-background.flag)":!reference_background?"GPU transforms (gpu-background.flag)":native_setting_gpu_rooms()?"GPU transforms (GPU rooms option)":"CPU transforms (GPU rooms off)");
   const int model=native_platform_console_model();
   const int defaults=native_settings_apply_console_defaults(model);
   sysLogPrintf(2,"Console: %s (model=%d)",native_console_name(model),model);
@@ -61,6 +63,11 @@ int native_game_start(const char *directory) {
   if (!native_convert_ensure(directory,native_platform_convert_progress)) {
     sysFatalError("%s",native_convert_error());
     return 0;
+  }
+  {
+    int bank=native_convert_dsp(directory,native_platform_convert_progress);
+    if(bank<0){sysFatalError("%s",native_convert_error());return 0;}
+    if(!bank)sysLogPrintf(1,"DSP bank unavailable; continuing with PCM");
   }
   if (!native_rom_data_init(directory)) {
     sysFatalError("%s",native_rom_data_error());
@@ -78,7 +85,7 @@ int native_game_start(const char *directory) {
     return 0;
   const int pcm_ready=native_audio_pcm_mount(directory);
   sysLogPrintf(2,"Preprocessed audio samples: %s",pcm_ready?"PCM cache active (both banks)":"unavailable; original decode fallback");
-  native_audio_configure(directory,native_setting_audio_mixer());
+  native_audio_configure(directory);
   native_audio_init();
   portKernelInit();
   kernel_ready = 1;

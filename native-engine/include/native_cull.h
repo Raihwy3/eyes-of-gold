@@ -33,4 +33,31 @@ inline float native_viewmodel_facing(float ax,float ay,float aw,
                  +double(aw)*(double(cx)*by-double(bx)*cy);
     return result>0?1.f:result<0?-1.f:0.f;
 }
+/* Stereo-aware horizontal clip bound for trivial frustum rejection.
+ * World stereo shifts clip X by ±(m - s*w), bounded in magnitude by s*w + m. */
+inline float native_stereo_x_bound(float w,float stereo_s,float stereo_m) {
+    return stereo_s>0.f?(1.f+stereo_s)*w+stereo_m:w;
+}
+/* Stereo-aware homogeneous winding rejection for clip-space world triangles.
+ * Shifting clip X by ±(m - s*w) leaves the s*w term's determinant contribution
+ * at zero and changes the facing determinant by ±m * ((cy*bw - by*cw) +
+ * (ay*cw - cy*aw) + (by*aw - ay*bw)). Reject on the CPU only when BOTH eyes
+ * agree the triangle is culled; PICA hardware culling handles per-eye splits.
+ * mode: 0 = none, 1 = G_CULL_FRONT, 2 = G_CULL_BACK, 3 = G_CULL_BOTH. */
+inline bool native_triangle_stereo_culled(unsigned mode,
+                                          float ax,float ay,float aw,
+                                          float bx,float by,float bw,
+                                          float cx,float cy,float cw,
+                                          float stereo_m) {
+    if(!mode)return false;
+    if(mode==3)return true;
+    if(!(stereo_m>0.f)) {
+        float cross=native_triangle_facing(ax,ay,aw,bx,by,bw,cx,cy,cw);
+        return mode==1?cross<=0.f:cross>=0.f;
+    }
+    double p0=double(cy)*bw,p1=double(by)*cw,p2=double(bx)*cw,p3=double(cx)*bw,p4=double(cx)*by,p5=double(bx)*cy;
+    double det=double(ax)*(p0-p1)+double(ay)*(p2-p3)+double(aw)*(p4-p5);
+    double reach=double(stereo_m)*1.02*std::fabs((p0-p1)+(double(ay)*cw-double(cy)*aw)+(double(by)*aw-double(ay)*bw));
+    return mode==1?det<= -reach:det>=reach;
+}
 #endif

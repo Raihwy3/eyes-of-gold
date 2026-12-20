@@ -16,3 +16,19 @@ All 20 campaign missions are available. The multiplayer maps are an
 experimental preview with one controlled player and a second idle player.
 There is no networking yet. Bugs and performance drops are still possible,
 especially on Old 3DS systems.
+
+Audio and GPU rooms
+
+ADPCM starts automatically using bundled OpenDSP firmware. No DSP dump
+is required for OpenDSP. Allow 2 MiB of free SD space for native-audio.dsp.
+The launcher builds it once from your cartridge cache. Old mixer settings
+and cpu-audio.flag are ignored. Music and effects volumes still work.
+
+GPU rooms starts on, including when upgrading an existing configuration.
+You can turn it off in graphics settings. The game remembers that choice.
+Reload the level after changing it.
+
+Native 800x240 Wide Mode
+Under Display, turn on Wide 800x240 to render the top screen natively at
+800x240 in 2D mode. Raising the 3D slider automatically switches back to
+400x240 per eye for stereoscopic 3D. Wide 800x240 starts off.

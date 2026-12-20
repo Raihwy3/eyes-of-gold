@@ -59,20 +59,15 @@ static void check_first_launch_defaults(void) {
     native_setting_set_crosshair(5);native_setting_set_watch(4);
     for(int i=0;i<7;i++)native_setting_set_game(i,i==6?2:1);
     native_setting_set_volume(0,12345);native_setting_set_volume(1,23456);
-    for(int mode=0;mode<4;mode++){native_setting_set_audio_mixer(mode);native_settings_init(directory);assert(native_setting_audio_mixer()==mode);}
-    native_setting_set_audio_mixer(1);
-    assert(native_setting_audio_mixer()==1);native_setting_set_audio_mixer(0);
     native_settings_init(directory);
     assert(native_setting_style()==9 && native_setting_aspect()==1);
     assert(native_setting_crosshair()==5 && native_setting_watch()==4);
     for(int i=0;i<7;i++)assert(native_setting_game(i)==(i==6?2:1));
     assert(native_setting_volume(0)==12345 && native_setting_volume(1)==23456);
-    assert(native_setting_audio_mixer()==0);
     char backup[520];snprintf(backup,sizeof backup,"%s.bak",path);
     assert(!rename(path,backup));native_settings_init(directory);
     assert(native_setting_crosshair()==5 && native_setting_watch()==4);
     assert(native_setting_volume(0)==12345 && native_setting_volume(1)==23456);
-    assert(native_setting_audio_mixer()==0);
     assert(!native_settings_apply_console_defaults(0));
 #ifdef NATIVE_TEST_FAT_RENAME
     assert(replace_rejected>0);
@@ -114,12 +109,12 @@ int main(void) {
         }
         assert(native_menu_category_option(category,count)==-1);
     }
-    for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++)assert(category_seen[i]);
+    for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++)assert(category_seen[i]==(i!=25));
     assert(native_menu_category_count(-1)==NATIVE_MENU_CATEGORY_COUNT);
     assert(native_menu_category_option(-1,0)==-1);
     puts("PASS frontend categories: all shared settings appear once, bounded rows and invalid access");
-    for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++){int row=native_menu_option_at(i);assert(row>=0 && row<NATIVE_MENU_OPTIONS_COUNT && !seen[row]);seen[row]=1;}
-    for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++)assert(seen[i]);
+    for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT-1;i++){int row=native_menu_option_at(i);assert(row>=0 && row<NATIVE_MENU_OPTIONS_COUNT && !seen[row]);seen[row]=1;}
+    for(int i=0;i<NATIVE_MENU_OPTIONS_COUNT;i++)assert(seen[i]==(i!=25));
     assert(native_menu_option_at(25)==22 && native_menu_option_at(26)==23 && native_menu_option_at(27)==21);
     assert(native_menu_option_at(41)==17 && native_menu_option_at(42)==24);
     assert(native_menu_option_at(45)==12 && native_menu_option_at(46)==20);
@@ -243,11 +238,15 @@ int main(void) {
     assert(native_setting_sensitivity()==75);native_setting_set_sensitivity(17);assert(native_setting_sensitivity()==75);
     assert(native_setting_fps()==30);native_setting_set_fps(45);assert(native_setting_fps()==30);
     assert(native_setting_aa()==0);native_setting_set_aa(2);assert(native_setting_aa()==0);
+    assert(native_setting_fast_color()==0);
+    native_setting_set_fast_color(1);native_settings_init(directory);assert(native_setting_fast_color()==0);
+    native_setting_set_fast_color(2);assert(native_setting_fast_color()==0);
+    native_setting_set_fast_color(0);native_settings_init(directory);assert(native_setting_fast_color()==0);
     native_setting_set_style(99);native_setting_set_watch(-1);assert(native_setting_style()==8 && native_setting_watch()==2);
     char path[512];snprintf(path,sizeof path,"%s/native-options.ini",directory);
     FILE *f=fopen(path,"w");assert(f);
     fputs("EOGSETTINGS1\ncontrol_style=9\ncrosshair_colour=1\nwatch_colour=3\naspect=1\nmusic_playback=1\nglass_detail=2\n",f);fclose(f);
-    native_settings_init(directory);assert(native_setting_style()==9 && native_setting_watch()==3 && native_setting_aa()==1 && native_setting_fps()==60 && native_setting_sensitivity()==250 && native_setting_sharpness()==0 && !native_setting_vignette() && !native_setting_bloom() && !native_setting_grain());
+    native_settings_init(directory);assert(native_setting_style()==9 && native_setting_watch()==3 && native_setting_aa()==1 && native_setting_fast_color()==0 && native_setting_fps()==60 && native_setting_sensitivity()==250 && native_setting_sharpness()==0 && !native_setting_vignette() && !native_setting_bloom() && !native_setting_grain());
     assert(native_setting_crosshair_shape()==0 && native_setting_crosshair_opacity()==-1);
     assert(native_setting_skin()==0 && native_setting_glass()==1); /* Removed music key is ignored. */
     native_setting_set_aa(0);native_settings_init(directory);assert(native_setting_aa()==0 && native_setting_style()==9);
@@ -257,6 +256,25 @@ int main(void) {
     native_settings_init(directory);assert(native_setting_style()==-1);
     f=fopen(path,"w");assert(f);fputs("EOGSETTINGS1\ncontrol_style=8\ncrosshair_colour=1\nwatch_colour=2\naspect=0\nn64_aa=99\n",f);fclose(f);
     native_settings_init(directory);assert(native_setting_aa()==1 && native_setting_style()==-1);
+    f=fopen(path,"w");assert(f);fputs("EOGSETTINGS1\ncontrol_style=8\ncrosshair_colour=1\nwatch_colour=2\naspect=0\nfast_color=2\n",f);fclose(f);
+    native_settings_init(directory);assert(native_setting_fast_color()==0 && native_setting_style()==-1);
+    f=fopen(path,"w");assert(f);fputs("EOGSETTINGS1\ncontrol_style=8\ncrosshair_colour=1\nwatch_colour=2\naspect=0\nfast_color=1\ngpu_rooms_v2=0\n",f);fclose(f);
+    native_settings_init(directory);
+    assert(!native_setting_fast_color() && !native_setting_gpu_rooms() && native_setting_style()==8);
+    assert(!native_setting_wide_mode());
+    native_setting_set_wide_mode(1);native_settings_init(directory);
+    assert(native_setting_wide_mode() && !native_setting_fast_color());
+    native_setting_set_wide_mode(0);
+    native_setting_set_style(9);
+    native_settings_init(directory);assert(!native_setting_fast_color() && native_setting_style()==9);
+    f=fopen(path,"w");assert(f);fputs("EOGSETTINGS1\ncontrol_style=8\ncrosshair_colour=1\nwatch_colour=2\naspect=0\ngpu_rooms=0\naudio_mixer=0\n",f);fclose(f);
+    native_settings_init(directory);assert(native_setting_gpu_rooms()==1 && native_setting_style()==8);
+    native_setting_set_gpu_rooms(0);
+    native_settings_init(directory);assert(!native_setting_gpu_rooms() && native_setting_style()==8);
+    native_setting_set_gpu_rooms(1);
+    native_settings_init(directory);assert(native_setting_gpu_rooms() && native_setting_style()==8);
+    f=fopen(path,"w");assert(f);fputs("EOGSETTINGS1\ncontrol_style=8\ncrosshair_colour=1\nwatch_colour=2\naspect=0\ngpu_rooms_v2=2\n",f);fclose(f);
+    native_settings_init(directory);assert(native_setting_gpu_rooms()==1 && native_setting_style()==-1);
     unlink(path);rmdir(directory);native_settings_init(NULL);
     for(unsigned mode=0;mode<65536;mode++) {
         assert(native_aa_render_mode(mode,1)==mode);

@@ -31,11 +31,11 @@ def decode_frame(frame,book,history):
             out.append(max(-32768,min(32767,value)))
     return out
 
-def generate():
+def generate(wave_sink=None):
     rompath=build.ROOT/'local/roms/GoldenEye.n64';out=build.BUILD/'audio-pcm';out.mkdir(exist_ok=True)
     target=build.BUILD/'native-audio.pcm';stamp=out/'stamp'
     digest=hashlib.sha256(Path(__file__).read_bytes()+str((rompath.stat().st_size,rompath.stat().st_mtime_ns)).encode()).hexdigest()
-    if target.exists() and stamp.exists() and stamp.read_text()==digest:return
+    if wave_sink is None and target.exists() and stamp.exists() and stamp.read_text()==digest:return
     rom=canonical_rom(rompath);books=[];book_ids={};records={};waves=0;raw=0;loop_waves=0;source_bytes=0
     for bank_start,bank_end,table in ((0x2ebde0,0x2f19a0,0x2f19a0),(0x3b4450,0x3b87f0,0x3b87f0)):
         bank=rom[bank_start:bank_end];seen=set();wave_offsets=set()
@@ -62,15 +62,23 @@ def generate():
             assert len(data)==length//9*9
             if (book_id,data,u32(wave+12)) in seen:continue
             seen.add((book_id,data,u32(wave+12)));waves+=1;source_bytes+=len(data)
-            def bake(first,history):
+            segments=[]
+            def bake(first,history,skip=0):
+                samples=history[skip:] if first else []
                 for at in range(first,len(data),9):
                     frame=data[at:at+9];prev2,prev1=history[-2:]
                     pcm=decode_frame(frame,coefficients,history)
+                    if wave_sink is not None:
+                        samples.extend(pcm)
+                        history=pcm
+                        continue
                     key=struct.pack('<Hhh',book_id,prev2,prev1)+frame
                     value=struct.pack('<16h',*pcm)
                     assert key not in records or records[key]==value
                     records[key]=value;history=pcm
+                if wave_sink is not None:segments.append(samples)
             bake(0,[0]*16)
+            start=end=count=0
             loop=u32(wave+12)
             if loop and u32(loop+8):
                 start,end=u32(loop),u32(loop+4)
@@ -78,7 +86,12 @@ def generate():
                 state=list(struct.unpack_from('>16h',bank,loop+12))
                 # alAdpcmPull restores the authored start-frame history, then
                 # decodes beginning at the following compressed frame.
-                bake((start//16+1)*9,state);loop_waves+=1
+                count=u32(loop+8)
+                bake((start//16+1)*9,state,start%16);loop_waves+=1
+            if wave_sink is not None:
+                wave_sink(table+base,wave,segments[0],start,end,count,
+                          segments[1][:end-start] if count else [])
+    if wave_sink is not None:return
     payload=bytearray()
     for b in books:payload+=struct.pack('<I',len(b))+b+bytes(256-len(b))
     for key,pcm in sorted(records.items()):payload+=key+pcm+b'\0' # 48 bytes, no implicit ABI padding.

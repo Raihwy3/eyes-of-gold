@@ -6,5 +6,7 @@ typedef int (*NativeConvertProgress)(const char *stage, unsigned done,
                                      unsigned total);
 int native_convert_ensure(const char *directory,
                           NativeConvertProgress progress);
+/* Optional direct audio cache. 1 = ready, 0 = use PCM, -1 = cancelled. */
+int native_convert_dsp(const char *directory, NativeConvertProgress progress);
 const char *native_convert_error(void);
 #endif

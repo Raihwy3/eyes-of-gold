@@ -33,9 +33,7 @@ static uint8_t native_clip_round(float value) {
                 bool behind=a->w<0 || b->w<0 || c->w<0;
                 bool reject=!behind && (a->clip_rej & b->clip_rej & c->clip_rej)!=0;
                 if(!reject && (rsp.geometry_mode&G_CULL_BOTH)) {
-                    float cross=native_triangle_facing(a->x,a->y,a->w,b->x,b->y,b->w,c->x,c->y,c->w);
-                    unsigned mode=rsp.geometry_mode&G_CULL_BOTH;
-                    reject=mode==G_CULL_BOTH || (mode==G_CULL_FRONT && cross<=0) || (mode==G_CULL_BACK && cross>=0);
+                    reject=native_triangle_stereo_culled(native_cull_mode(rsp.geometry_mode),a->x,a->y,a->w,b->x,b->y,b->w,c->x,c->y,c->w,native_active_stereo_m(false));
                 }
                 if(reject) {
                     if(native_rsp_profile::enabled) {

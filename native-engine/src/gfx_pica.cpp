@@ -7,6 +7,7 @@
 #include "gfx_window_manager_api.h"
 #include "native_clip_shbin.h"
 #include "native_world_shbin.h"
+#include "native_world_lit_shbin.h"
 #include "native_gpu_world.h"
 #include "native_display.h"
 #include "native_graphics.h"
@@ -22,6 +23,9 @@
 #include "pica_alpha_product.h"
 #include "pica_tev_cache.h"
 #include "pica_texcoord.h"
+#include "pica_texture_format.h"
+#include "pica_vram_cache.h"
+#include "pica_deferred_frame.h"
 #include "pica_noise.h"
 #include "pica_decal_depth.h"
 #include "native_cart.h"
@@ -47,6 +51,10 @@ extern "C" void native_graphics_destroy_interpreter(void);
 extern "C" void native_platform_log_batch_begin(void) __attribute__((weak));
 extern "C" void native_platform_log_batch_end(void) __attribute__((weak));
 extern "C" void sysLogPrintf(int, const char *, ...);
+#ifdef __3DS__
+extern "C" void C3Di_UpdateContext(void);
+extern "C" bool C3Di_SplitFrame(u32 **pBuf, u32 *pSize);
+#endif
 struct ShaderProgram {
   uint64_t id0;
   uint32_t id1;
@@ -55,13 +63,31 @@ struct ShaderProgram {
 };
 struct Texture {
   C3D_Tex gpu;
+  C3D_Tex vram;
   unsigned width, height, levels, lod_extra_bytes;
+  unsigned vram_bytes, last_used_frame;
   bool ready, linear, requested_mips, lod_failed;
+  bool in_vram, vram_queued;
   unsigned cms, cmt;
 };
+static inline int16_t s16_uv2(float v) {
+  float scaled = std::clamp(v * 4096.f, -32768.f, 32767.f);
+  return static_cast<int16_t>(scaled >= 0.f ? scaled + .5f : scaled - .5f);
+}
+static inline int16_t s16_pos(float v) {
+  float clamped = std::clamp(v, -32768.f, 32767.f);
+  return static_cast<int16_t>(clamped >= 0.f ? clamped + .5f : clamped - .5f);
+}
 struct Vertex {
-  float pos[4], color[4], uv[3][2];
+  float pos[4];
+  uint8_t color[4];
+  float uv[2][2];
+  int16_t uv2[2];
 };
+static_assert(sizeof(Vertex) == 40, "Vertex must be 40 bytes");
+#include "pica_room_vbo.h"
+#include "pica_color_plan.h"
+#include "native_unorm.h"
 // IDs are valid only during the synchronous producer draw. They identify
 // complete packed vertices, not model addresses or approximate attributes.
 static const float *source_vertex_base;
@@ -102,6 +128,19 @@ static C3D_RenderTarget *target,*watch_target,*right_target;
 static float stereo_slider;
 static bool stereo_active,ui_rect_scope,frontend_ui,viewmodel_scope;
 static int top_sample_scale=1;
+static bool top_wide_mode=false;
+static int scene_edge(int v){return top_wide_mode?v*2:v;}
+static int scene_x(int y){return y*top_sample_scale;}
+static void scene_view(int x,int y,int w,int h){
+  int l=scene_x(y),b=scene_edge(400-x-w);
+  C3D_SetViewport(l,b,std::max(1,scene_x(y+h)-l),std::max(1,scene_edge(400-x)-b));
+}
+static void scene_clip(int x,int y,int w,int h){
+  C3D_SetScissor(GPU_SCISSOR_NORMAL,scene_x(std::clamp(y,0,240)),scene_edge(std::clamp(400-x-w,0,400)),
+                 scene_x(std::clamp(y+h,0,240)),scene_edge(std::clamp(400-x,0,400)));
+}
+static bool top_fast_color=false;
+static inline u32 top_clear_color(){return top_fast_color?0x00000000u:0x000000ffu;}
 static unsigned top_output_flags;
 static C3D_Mtx stereo_tilt[11]; // flat, UI, first-person and world left/right
 static void flush_draw();
@@ -131,7 +170,8 @@ extern "C" void native_pica_projection(float a,float b,float c,float d){
 extern "C" void native_pica_frontend_ui(int enabled){frontend_ui=enabled!=0;}
 extern "C" int native_pica_ui_rect(int enabled);
 static Vertex *watch_vertices;
-static C3D_BufInfo top_buffer,watch_buffer;
+static C3D_BufInfo top_buffer,watch_buffer,world_buffer;
+static C3D_AttrInfo clip_attr_info,world_attr_info;
 static bool watch_scope,watch_tabs,watch_body,watch_seen,watch_attached;
 static unsigned watch_tab_triangles;
 static bool watch_rect_active;
@@ -143,22 +183,79 @@ static DVLB_s *shader;
 static shaderProgram_s program;
 static int tilt_uniform,clip_tilt_uniform,world_tilt_uniform,world_matrix_uniform;
 static int clip_stereo_uniform,world_stereo_uniform;
-static DVLB_s *world_shader;
-static shaderProgram_s world_program;
-static bool gpu_world;
-static unsigned gpu_world_draws;
-static constexpr unsigned WORLD_PALETTE_SIZE=20;
+static int clip_eye_uniform=5,world_eye_uniform=5;
+struct StereoReplayOp { u32 *list; u32 words; C3D_ClearBits clear_bits; };
+static constexpr unsigned MAX_STEREO_REPLAY_OPS=12;
+static StereoReplayOp stereo_replay_ops[MAX_STEREO_REPLAY_OPS];
+static unsigned stereo_replay_count;
+static bool stereo_replay_active;
+static size_t flushed_vertices,flushed_world_vertices,flushed_indices;
+static bool depth_state_valid,depth_range_valid,viewport_valid,scissor_valid,blend_valid;
+static bool last_depth_write,last_depth_compare,last_depth_prim;
+static uint16_t last_depth_mode;
+static float last_depth_near,last_depth_far;
+static void *bound_tex_data[3];
+static u32 bound_tex_param[3];
+static unsigned bound_tex_levels[3];
+static inline void invalidate_bound_tex() {
+  bound_tex_data[0]=bound_tex_data[1]=bound_tex_data[2]=nullptr;
+  bound_tex_param[0]=bound_tex_param[1]=bound_tex_param[2]=0;
+  bound_tex_levels[0]=bound_tex_levels[1]=bound_tex_levels[2]=~0u;
+}
+static inline void bind_tex(int unit,C3D_Tex *tex) {
+  unsigned levels=(unsigned(tex->minLevel)<<8)|unsigned(tex->maxLevel);
+  if(bound_tex_data[unit]==tex->data && bound_tex_param[unit]==tex->param && bound_tex_levels[unit]==levels)return;
+  bound_tex_data[unit]=tex->data;bound_tex_param[unit]=tex->param;bound_tex_levels[unit]=levels;
+  C3D_TexBind(unit,tex);
+}
+static DVLB_s *world_shader,*world_lit_shader;
+static shaderProgram_s world_program,world_lit_program;
+static int world_lit_tilt_uniform,world_lit_stereo_uniform,world_lit_eye_uniform=5;
+static int world_lit_matrix_uniform,world_lit_color_uniform,world_lit_ambient_uniform;
+static bool gpu_world,world_lit_active;
+static unsigned gpu_world_draws,gpu_world_lit_draws;
+static constexpr unsigned WORLD_PALETTE_SIZE=20,WORLD_LIT_PALETTE_SIZE=16;
 static bool world_palette_active;
-static unsigned world_palette_count,world_palette_row,world_palette_cull;
+static unsigned world_palette_count,world_palette_row,world_palette_cull,clip_cull;
 static unsigned world_palette_switches,world_palette_continued,world_palette_rollovers;
+static float world_lit_color[3],world_lit_ambient[3];
 static std::vector<ShaderProgram *> shaders;
 static std::vector<Texture *> textures(1, nullptr);
-static std::vector<C3D_Tex> retired;
+static std::vector<C3D_Tex> retired[2];
 static ShaderProgram *active;
 static unsigned upload_tile;
 static unsigned selected[2], next_fb = 1, frame_count, triangle_count,
                              upload_count;
 static bool in_frame;
+static Vertex *vertices_buf[2];
+static WorldVertex *world_vertices_buf[2];
+static uint16_t *world_indices_buf[2];
+static u32 *deferred_cmdbuf[2];
+static u32 deferred_cmdbuf_words;
+static PicaSlotRing frame_ring;
+static PicaDeferredQueue deferred_queue;
+static u32 deferred_words_used;
+static bool deferred_supported, deferred_recording, deferred_used_this_frame, in_gpu_frame;
+static bool last_frame_stereo_active, last_frame_frontend_ui;
+static u64 frame_wait_ticks;
+struct StereoDepthSnapshot {
+  StereoDepthFrame frame;
+  bool copied = false, reticle_seen = false, watch_seen = false;
+  bool stereo_active = false, frontend_ui = false;
+  float reticle_x = 0.f, reticle_y = 0.f;
+  bool pending = false;
+};
+static StereoDepthSnapshot prev_depth_snapshot;
+static bool gpu_may_be_busy() { return in_frame || (deferred_supported && frame_count > 0); }
+static void drain_retired_slot(unsigned slot) {
+  for (auto &t : retired[slot])
+    C3D_TexDelete(&t);
+  retired[slot].clear();
+}
+static void drain_all_retired() {
+  drain_retired_slot(0);
+  drain_retired_slot(1);
+}
 static unsigned gpu_phase;
 extern "C" unsigned native_graphics_phase(void) {return __atomic_load_n(&gpu_phase,__ATOMIC_ACQUIRE); }
 static unsigned bright_vertices,clip_vertices,draw_calls,near_vertices,far_vertices,behind_vertices;
@@ -167,14 +264,15 @@ static bool last_depth,last_blend;
 static PicaDepthPlan sharp_depth={false,false,false,0};
 static float sharp_depth_scale=-1,sharp_depth_bias;
 static void restore_top_view() {
-  C3D_SetViewport(last_viewport[1]*top_sample_scale,400-last_viewport[0]-last_viewport[2],last_viewport[3]*top_sample_scale,last_viewport[2]);
-  C3D_SetScissor(GPU_SCISSOR_NORMAL,std::clamp(last_scissor[1],0,240)*top_sample_scale,std::clamp(400-last_scissor[0]-last_scissor[2],0,400),
-    std::clamp(last_scissor[1]+last_scissor[3],0,240)*top_sample_scale,std::clamp(400-last_scissor[0],0,400));
+  scene_view(last_viewport[0],last_viewport[1],last_viewport[2],last_viewport[3]);
+  scene_clip(last_scissor[0],last_scissor[1],last_scissor[2],last_scissor[3]);
 }
 
 
 static Vertex *vertices;
 static size_t vertex_count;
+static WorldVertex *world_vertices;
+static size_t world_vertex_count;
 static uint16_t *world_indices;
 static size_t world_index_count;
 static bool pending_indexed;
@@ -188,6 +286,14 @@ static constexpr unsigned MAX_VERTICES = 32768;
 static FilteringMode filtering = FILTER_NONE;
 static MipmapFilteringMode mip_filter = MIPMAP_DISABLED;
 static C3D_Tex scalar_ramp;
+static C3D_Tex scalar_ramp_vram;
+static bool scalar_ramp_in_vram;
+static inline C3D_Tex *scalar_ramp_tex() {
+  return scalar_ramp_in_vram ? &scalar_ramp_vram : &scalar_ramp;
+}
+static inline C3D_Tex *active_tex(Texture *t) {
+  return t->in_vram ? &t->vram : &t->gpu;
+}
 static C3D_Tex noise_samples[2];
 static PicaInputPlan inputs;
 static bool tev_valid;
@@ -197,6 +303,97 @@ static PicaTevCache<MaterialSetup> material_cache;
 static unsigned tev_configs,tev_reuses,material_hits,material_builds;
 static PicaOrderedDraw pending_draw;
 static unsigned gpu_draws,merged_draws;
+static inline void invalidate_render_state_caches() {
+  tev_valid=false;
+  depth_state_valid=depth_range_valid=viewport_valid=scissor_valid=blend_valid=false;
+  invalidate_bound_tex();
+}
+static void flush_pending_buffers() {
+  mesh_cache.flush();
+  if(!retained_stream_enabled())retained_meshes.flush();
+  if(vertex_count>flushed_vertices) {
+    GSPGPU_FlushDataCache(vertices+flushed_vertices,(vertex_count-flushed_vertices)*sizeof(Vertex));
+    flushed_vertices=vertex_count;
+  }
+  if(world_vertex_count>flushed_world_vertices) {
+    GSPGPU_FlushDataCache(world_vertices+flushed_world_vertices,(world_vertex_count-flushed_world_vertices)*sizeof(WorldVertex));
+    flushed_world_vertices=world_vertex_count;
+  }
+  if(world_index_count>flushed_indices) {
+    GSPGPU_FlushDataCache(world_indices+flushed_indices,(world_index_count-flushed_indices)*sizeof(uint16_t));
+    flushed_indices=world_index_count;
+  }
+}
+#ifdef __3DS__
+static void close_stereo_segment(bool record) {
+  flush_pending_buffers();
+  C3Di_UpdateContext();
+  u32 *list=nullptr;u32 words=0;
+  if(!C3Di_SplitFrame(&list,&words) || !list || !words)return;
+  GSPGPU_FlushDataCache(list,words*4);
+  GX_ProcessCommandList(list,words*4,0);
+  if(record && stereo_replay_count<MAX_STEREO_REPLAY_OPS)
+    stereo_replay_ops[stereo_replay_count++]={list,words,(C3D_ClearBits)0};
+}
+#endif
+extern "C" int native_pica_gpu_world(const NativeGpuWorld *world);
+static void finish_stereo_replay() {
+#ifdef __3DS__
+  if(!stereo_replay_active)return;
+  flush_draw();
+  if(world_palette_active)native_pica_gpu_world(nullptr);
+  close_stereo_segment(true);
+  stereo_replay_active=false;
+  if(right_target)right_target->used=true;
+  if(stereo_replay_count>0) {
+    C3D_FrameDrawOn(right_target);
+    C3D_SetViewport(0,0,scene_x(240),scene_edge(400));
+    C3D_SetScissor(GPU_SCISSOR_NORMAL,0,0,scene_x(240),scene_edge(400));
+    C3D_BindProgram(&program);
+    C3D_SetAttrInfo(&clip_attr_info);
+    C3D_SetBufInfo(&top_buffer);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
+    C3D_DepthMap(true,-1,0);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_AlphaTest(false,GPU_ALWAYS,0);
+    C3D_TexEnvBufUpdate(C3D_Both,0);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,clip_tilt_uniform,&stereo_tilt[0]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_stereo_uniform,0,0,0,0);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_eye_uniform,-1.f,0,0,0);
+    C3Di_UpdateContext();
+    u32 *slist=nullptr;u32 swords=0;
+    if(C3Di_SplitFrame(&slist,&swords) && slist && swords) {
+      GSPGPU_FlushDataCache(slist,swords*4);
+      GX_ProcessCommandList(slist,swords*4,0);
+    }
+    for(unsigned i=0;i<stereo_replay_count;i++) {
+      const auto &op=stereo_replay_ops[i];
+      if(op.clear_bits)C3D_RenderTargetClear(right_target,op.clear_bits,top_clear_color(),0);
+      else GX_ProcessCommandList(op.list,op.words*4,0);
+    }
+    C3D_FrameDrawOn(target);
+    if(viewport_valid && scissor_valid)restore_top_view();
+    else {
+      C3D_SetViewport(0,0,scene_x(240),scene_edge(400));
+      C3D_SetScissor(GPU_SCISSOR_NORMAL,0,0,scene_x(240),scene_edge(400));
+    }
+    C3D_BindProgram(&program);tilt_uniform=clip_tilt_uniform;
+    C3D_SetAttrInfo(&clip_attr_info);
+    C3D_SetBufInfo(&top_buffer);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,clip_tilt_uniform,&stereo_tilt[0]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_stereo_uniform,0,0,0,0);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_eye_uniform,1.f,0,0,0);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(sharp_depth.test,sharp_depth.compare?(sharp_depth.inclusive?GPU_GEQUAL:GPU_GREATER):GPU_ALWAYS,sharp_depth.write?GPU_WRITE_ALL:GPU_WRITE_COLOR);
+    C3D_DepthMap(true,sharp_depth_scale,sharp_depth_bias);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,last_blend?GPU_SRC_ALPHA:GPU_ONE,last_blend?GPU_ONE_MINUS_SRC_ALPHA:GPU_ZERO,GPU_ONE,GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_AlphaTest(false,GPU_ALWAYS,0);
+    invalidate_render_state_caches();
+  }
+  stereo_replay_count=0;
+#endif
+}
 static void flush_draw() {
   if(!pending_draw.count)return;
 #ifdef __3DS__
@@ -215,7 +412,7 @@ static void flush_draw() {
   const unsigned left_eye=flat_overlay?0:sky_scope?9:reticle_scope?7:viewmodel_scope?3:raised?1:5;
   const unsigned right_eye=flat_overlay?0:sky_scope?10:reticle_scope?8:viewmodel_scope?4:raised?2:6;
   const float eye_translation=stereo_active && !flat_overlay && !raised && !sky_scope?native_stereo_eye_translation(stereo_slider,false,viewmodel_scope,world_convergence):0.f;
-  const int stereo_uniform=world_palette_active?world_stereo_uniform:clip_stereo_uniform;
+  const int stereo_uniform=world_palette_active?(world_lit_active?world_lit_stereo_uniform:world_stereo_uniform):clip_stereo_uniform;
   // World geometry must retain the full off-axis eye projection. Clamping
   // each vertex separately collapses all close surfaces onto one depth plane.
   const float full_world_depth=stereo_active && !flat_overlay && !raised && !viewmodel_scope && !sky_scope?1.f:0.f;
@@ -233,11 +430,15 @@ static void flush_draw() {
     depth_frame.samples=top_sample_scale;depth_frame.width=target->frameBuf.width;depth_frame.height=target->frameBuf.height;
   }
   const float shift_limit=reticle_scope?.30f:stereo_slider*.03f;
+  if(!world_palette_active) {
+    const unsigned effective_cull=full_world_depth?clip_cull:0;
+    C3D_CullFace(!effective_cull?GPU_CULL_NONE:effective_cull==1?GPU_CULL_FRONT_CCW:GPU_CULL_BACK_CCW);
+  }
   C3D_FVUnifSet(GPU_VERTEX_SHADER,stereo_uniform,stereo_active?shift_limit:0.f,eye_translation,shader_full_depth,0);
   if(stereo_active)C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,tilt_uniform,&stereo_tilt[left_eye]);
   if(pending_indexed)C3D_DrawElements(GPU_TRIANGLES,pending_draw.count,C3D_UNSIGNED_SHORT,(pending_elements?pending_elements:world_indices)+pending_draw.first);
   else C3D_DrawArrays(GPU_TRIANGLES,pending_draw.first,pending_draw.count);
-  if(stereo_active) {
+  if(stereo_active && right_target && !stereo_replay_active && !deferred_recording) {
     C3D_FrameDrawOn(right_target);restore_top_view();
     C3D_FVUnifSet(GPU_VERTEX_SHADER,stereo_uniform,shift_limit,-eye_translation,shader_full_depth,0);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,tilt_uniform,&stereo_tilt[right_eye]);
@@ -247,6 +448,7 @@ static void flush_draw() {
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,tilt_uniform,&stereo_tilt[0]);
     // Direct bottom-screen and postprocess draws use the restored flat camera.
     C3D_FVUnifSet(GPU_VERTEX_SHADER,stereo_uniform,0,0,0,0);
+    if(!world_palette_active && clip_cull)C3D_CullFace(GPU_CULL_NONE);
   }
   if(!pending_indexed)mirror_draw(pending_draw.first,pending_draw.count);
   ++gpu_draws;pending_draw.clear();pending_indexed=false;pending_elements=nullptr;
@@ -259,31 +461,80 @@ extern "C" void native_pica_sky(int enabled){
  if(sky_scope==(enabled!=0))return;
  flush_draw();sky_scope=enabled!=0;
 }
+extern "C" void native_pica_clip_cull(unsigned mode){
+ if(mode>2)mode=0;
+ if(clip_cull==mode)return;
+ if(!world_palette_active)flush_draw();
+ clip_cull=mode;
+}
+#include "pica_portal.h"
+static uint32_t portal_eyes;
+extern "C" uint32_t native_pica_portal_eyes(void) {
+  return __atomic_load_n(&portal_eyes,__ATOMIC_ACQUIRE);
+}
+static void publish_portal_eyes(float slider) {
+  uint32_t eyes=pica_portal_pack(native_stereo_profile::separation*std::clamp(slider,0.f,2.f),world_convergence);
+  __atomic_store_n(&portal_eyes,eyes,__ATOMIC_RELEASE);
+}
+extern "C" void native_pica_stereo_cull(float *out_s,float *out_m){
+ if(!stereo_active || frontend_ui){
+  if(out_s)*out_s=0.f;
+  if(out_m)*out_m=0.f;
+  return;
+ }
+ const float s=native_stereo_profile::separation*std::clamp(stereo_slider,0.f,2.f);
+ if(out_s)*out_s=s;
+ if(out_m)*out_m=s*world_convergence;
+}
 extern "C" int native_pica_gpu_world_supported(void){
   static const bool disabled=getenv("EOG_DISABLE_GPU_WORLD")!=nullptr;
-  return world_indices && !disabled;
+  return world_vertices && world_indices && !disabled;
+}
+extern "C" int native_pica_gpu_world_lit_supported(void){
+  static const bool disabled=getenv("EOG_DISABLE_VS_LIGHTING")!=nullptr;
+  return world_vertices && world_indices && !disabled && world_lit_shader!=nullptr;
 }
 extern "C" int native_pica_gpu_world(const NativeGpuWorld *world) {
   // Producers frequently end an already inactive model scope. Keep clip draws
   // queued instead of flushing and rebinding the same shader for these no-ops.
   if(!world && !world_palette_active)return 1;
+  const bool want_lit=world && world->lit && world_lit_shader!=nullptr;
   // Appending immutable matrix rows cannot affect vertices already pending.
-  // Only changes to shader/culling or recycling a full palette are barriers.
+  // Only changes to shader/culling/light colors or recycling a full palette are barriers.
   bool entering=world && !world_palette_active;
+  bool shader_change=world && world_palette_active && want_lit!=world_lit_active;
   bool cull_change=world && world_palette_active && world->cull!=world_palette_cull;
+  bool light_col_change=want_lit && world_lit_active &&
+    (memcmp(world->light_col,world_lit_color,sizeof world_lit_color)!=0 ||
+     memcmp(world->ambient_col,world_lit_ambient,sizeof world_lit_ambient)!=0);
   static const bool single_matrix=getenv("EOG_DISABLE_MATRIX_PALETTE")!=nullptr;
-  bool full=world && world_palette_active && (world_palette_count==WORLD_PALETTE_SIZE || single_matrix);
-  bool barrier=!world || entering || cull_change || full;
+  const unsigned palette_cap=want_lit?WORLD_LIT_PALETTE_SIZE:WORLD_PALETTE_SIZE;
+  bool full=world && world_palette_active && !shader_change && (world_palette_count==palette_cap || single_matrix);
+  bool barrier=!world || entering || shader_change || cull_change || light_col_change || full;
   if(barrier)flush_draw();
   if(full)++world_palette_rollovers;
   if(world){++world_palette_switches;if(!barrier && pending_draw.count)++world_palette_continued;}
-  if(!world || entering) {
-    C3D_BindProgram(world?&world_program:&program);
-    tilt_uniform=world?world_tilt_uniform:clip_tilt_uniform;
+  if(!world || entering || shader_change) {
+    C3D_BindProgram(!world?&program:want_lit?&world_lit_program:&world_program);
+    tilt_uniform=!world?clip_tilt_uniform:want_lit?world_lit_tilt_uniform:world_tilt_uniform;
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,tilt_uniform,&stereo_tilt[0]);
   }
+  if(!world || entering) {
+    C3D_SetAttrInfo(world?&world_attr_info:&clip_attr_info);
+    C3D_SetBufInfo(world?&world_buffer:&top_buffer);
+  }
+  if(want_lit && (entering || shader_change || light_col_change)) {
+    memcpy(world_lit_color,world->light_col,sizeof world_lit_color);
+    memcpy(world_lit_ambient,world->ambient_col,sizeof world_lit_ambient);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,world_lit_color_uniform,
+                  world_lit_color[0],world_lit_color[1],world_lit_color[2],0.f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,world_lit_ambient_uniform,
+                  world_lit_ambient[0],world_lit_ambient[1],world_lit_ambient[2],0.f);
+  }
   if(barrier)world_palette_count=0;
-  world_palette_row=world_palette_count*4;
+  const unsigned stride_regs=want_lit?5u:4u;
+  world_palette_row=world_palette_count*stride_regs;
+  const int matrix_base=want_lit?world_lit_matrix_uniform:world_matrix_uniform;
   // Form PICA depth BEFORE the shader's float24 matrix multiply. Subtracting
   // separately transformed clip Z/W loses the small depth difference at
   // world-scale distances and makes GPU meshes fight CPU-clipped surfaces.
@@ -293,11 +544,15 @@ extern "C" int native_pica_gpu_world(const NativeGpuWorld *world) {
     for(unsigned col=0;col<4;col++)rows[2][col]=float((double(world->rows[2][col])-world->rows[3][col])*.5);
   }
   if(world)for(unsigned row=0;row<4;row++)
-    C3D_FVUnifSet(GPU_VERTEX_SHADER,world_matrix_uniform+world_palette_row+row,
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,matrix_base+world_palette_row+row,
       rows[row][0],rows[row][1],rows[row][2],rows[row][3]);
+  if(want_lit)
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,matrix_base+world_palette_row+4,
+      world->light_dir[0],world->light_dir[1],world->light_dir[2],0.f);
   if(world){++world_palette_count;world_palette_cull=world->cull;}
   if(!world || entering || cull_change)
     C3D_CullFace(!world || !world->cull?GPU_CULL_NONE:world->cull==1?GPU_CULL_FRONT_CCW:GPU_CULL_BACK_CCW);
+  world_lit_active=want_lit;
   gpu_world=world_palette_active=world!=nullptr;
   return 1;
 }
@@ -307,6 +562,9 @@ extern "C" int native_pica_ui_rect(int enabled) {
   if(ui_rect_scope==(enabled!=0))return 1;
   flush_draw();ui_rect_scope=enabled!=0;return 1;
 }
+#ifdef __3DS__
+static void exit_deferred_to_sync();
+#endif
 #include "pica_watch_mirror.h"
 static unsigned texture_lod_level,texture_lod_draws[4],texture_lod_promotions,texture_lod_extra_live;
 static constexpr unsigned texture_lod_budget=512*1024;
@@ -394,11 +652,149 @@ static void select_texture(int tile, uint32_t id, bool) {
   upload_tile = tile;
 }
 static void dispose(C3D_Tex gpu) {
-  if (in_frame)
-    retired.push_back(gpu);
+  if (gpu_may_be_busy())
+    retired[frame_ring.current()].push_back(gpu);
   else
     C3D_TexDelete(&gpu);
 }
+#ifdef __3DS__
+static std::vector<void *> retired_vram[2];
+static PicaVramQueue pending_vram_queue;
+static PicaVramStats vram_stats;
+static bool vram_cache_enabled() {
+  static const bool on = getenv("EOG_DISABLE_VRAM_TEXTURES") == nullptr;
+  return on;
+}
+static void vram_retire_ptr(void *ptr, bool immediate = false) {
+  if (!ptr)
+    return;
+  if (!immediate && gpu_may_be_busy())
+    retired_vram[frame_ring.current()].push_back(ptr);
+  else
+    vramFree(ptr);
+}
+static void vram_demote_texture(Texture *t, bool immediate = false) {
+  if (!t || !t->in_vram)
+    return;
+  vram_retire_ptr(t->vram.data, immediate);
+  vram_stats.live_bytes -= t->vram_bytes;
+  vram_stats.live_count--;
+  vram_stats.evictions++;
+  t->vram = {};
+  t->vram_bytes = 0;
+  t->in_vram = false;
+  invalidate_bound_tex();
+}
+static void vram_drain_retired_slot(unsigned slot) {
+  for (void *p : retired_vram[slot])
+    vramFree(p);
+  retired_vram[slot].clear();
+}
+static void vram_drain_all_retired() {
+  vram_drain_retired_slot(0);
+  vram_drain_retired_slot(1);
+}
+static void vram_evict_all() {
+  if (scalar_ramp_in_vram) {
+    vramFree(scalar_ramp_vram.data);
+    vram_stats.live_bytes -= scalar_ramp_vram.size;
+    vram_stats.live_count--;
+    vram_stats.evictions++;
+    scalar_ramp_vram = {};
+    scalar_ramp_in_vram = false;
+  }
+  for (Texture *t : textures) {
+    if (!t)
+      continue;
+    if (t->in_vram) {
+      vramFree(t->vram.data);
+      vram_stats.live_bytes -= t->vram_bytes;
+      vram_stats.live_count--;
+      vram_stats.evictions++;
+      t->vram = {};
+      t->vram_bytes = 0;
+      t->in_vram = false;
+    }
+    t->vram_queued = false;
+  }
+  pending_vram_queue.clear();
+  vram_drain_all_retired();
+  invalidate_bound_tex();
+}
+static void vram_sweep_idle() {
+  for (Texture *t : textures) {
+    if (t && t->in_vram && pica_vram_is_idle(frame_count, t->last_used_frame))
+      vram_demote_texture(t, true);
+  }
+}
+static void vram_process_uploads(bool drain_all = false) {
+  if (drain_all)
+    vram_drain_all_retired();
+  else
+    vram_drain_retired_slot(frame_ring.previous());
+  if (!vram_cache_enabled())
+    return;
+  bool any_promoted = false;
+  if (!scalar_ramp_in_vram && scalar_ramp.data &&
+      pica_vram_can_fit(vramSpaceFree(), scalar_ramp.size)) {
+    void *dst = vramAlloc(scalar_ramp.size);
+    if (dst) {
+      C3D_SyncTextureCopy(static_cast<u32 *>(scalar_ramp.data), 0,
+                          static_cast<u32 *>(dst), 0, scalar_ramp.size, 8);
+      scalar_ramp_vram = scalar_ramp;
+      scalar_ramp_vram.data = dst;
+      scalar_ramp_in_vram = true;
+      vram_stats.live_bytes += scalar_ramp.size;
+      vram_stats.live_count++;
+      vram_stats.promotions++;
+      any_promoted = true;
+    }
+  }
+  bool swept = false;
+  unsigned promoted = 0;
+  size_t consumed = 0;
+  while (consumed < pending_vram_queue.size() &&
+         promoted < PICA_VRAM_MAX_PROMOTIONS) {
+    uint32_t id = pending_vram_queue.at(consumed++);
+    if (!id || id >= textures.size() || !textures[id])
+      continue;
+    Texture *t = textures[id];
+    t->vram_queued = false;
+    if (!t->ready || t->in_vram || !t->gpu.data)
+      continue;
+    unsigned total = C3D_TexCalcTotalSize(t->gpu.size, t->levels);
+    if (!pica_vram_can_promote(vramSpaceFree(), total, promoted)) {
+      if (!swept) {
+        vram_sweep_idle();
+        swept = true;
+      }
+      if (!pica_vram_can_promote(vramSpaceFree(), total, promoted))
+        continue;
+    }
+    void *dst = vramAlloc(total);
+    if (!dst)
+      continue;
+    C3D_SyncTextureCopy(static_cast<u32 *>(t->gpu.data), 0,
+                        static_cast<u32 *>(dst), 0, total, 8);
+    t->vram = t->gpu;
+    t->vram.data = dst;
+    t->vram_bytes = total;
+    t->in_vram = true;
+    vram_stats.live_bytes += total;
+    vram_stats.live_count++;
+    vram_stats.promotions++;
+    promoted++;
+    any_promoted = true;
+  }
+  pending_vram_queue.consume(consumed);
+  if (any_promoted)
+    invalidate_bound_tex();
+}
+#else
+static inline void vram_demote_texture(Texture *, bool = false) {}
+static inline void vram_evict_all() {}
+static inline void vram_process_uploads(bool = false) {}
+#endif
 static unsigned power2(unsigned n) {
   unsigned p = 8;
   while (p < n)
@@ -433,32 +829,23 @@ static void upload(const uint8_t *rgba, uint32_t w, uint32_t h, bool mipmaps) {
   if (!w || !h || w > 1024 || h > 1024)
     sysFatalError("Native PICA: texture size %ux%u", w, h);
   Texture *t = texture(upload_tile);
+  vram_demote_texture(t);
+  t->vram_queued = false;
   if (t->ready){release_texture_lod_budget(t);dispose(t->gpu);}
   unsigned pw = power2(w), ph = power2(h);
-  if (!(mipmaps ? C3D_TexInitMipmap(&t->gpu, pw, ph, GPU_RGBA8)
-                : C3D_TexInit(&t->gpu, pw, ph, GPU_RGBA8)))
+  GPU_TEXCOLOR fmt = pica_choose_texture_format(rgba, w, h);
+  if (!(mipmaps ? C3D_TexInitMipmap(&t->gpu, pw, ph, fmt)
+                : C3D_TexInit(&t->gpu, pw, ph, fmt)))
     sysFatalError("Native PICA: texture allocation failed");
   t->lod_failed=false;
   t->levels = t->gpu.maxLevel;
   t->width = w;
   t->height = h;
   t->ready = true;
-  auto *dst = static_cast<uint8_t *>(t->gpu.data);
-  // Replicate edge pixels into POT padding. Store rows consistently with UVs;
-  // GPU_RGBA8 bytes are A,B,G,R, and each 8x8 tile uses Morton ordering.
-  for (unsigned y = 0; y < ph; ++y)
-    for (unsigned x = 0; x < pw; ++x) {
-      unsigned src =
-          (std::min<unsigned>(y, h - 1) * w + std::min<unsigned>(x, w - 1)) * 4;
-      unsigned out =
-          ((y / 8) * (pw / 8) * 64 + (x / 8) * 64 + morton(x & 7, y & 7)) * 4;
-      dst[out] = rgba[src + 3];
-      dst[out + 1] = rgba[src + 2];
-      dst[out + 2] = rgba[src + 1];
-      dst[out + 3] = rgba[src];
-    }
-  if (mipmaps)
-    C3D_TexGenerateMipmap(&t->gpu, GPU_TEXFACE_2D);
+  pica_swizzle_texture(rgba, w, h, static_cast<uint8_t *>(t->gpu.data), pw, ph, fmt);
+  if (mipmaps && t->levels > 0)
+    pica_generate_mipmaps(static_cast<uint8_t *>(t->gpu.data), pw, ph, t->levels, fmt);
+  invalidate_bound_tex();
   apply_sampler(t);
   C3D_TexFlush(&t->gpu);
   ++upload_count;
@@ -470,12 +857,15 @@ static void ensure_texture_lods(Texture *tex) {
   unsigned extra=C3D_TexCalcTotalSize(tex->gpu.size,available)-C3D_TexCalcTotalSize(tex->gpu.size,tex->levels);
   if(texture_lod_promotions>=4 || extra>texture_lod_budget-texture_lod_extra_live)return;
   C3D_Tex replacement={};
-  C3D_TexInitParams params={tex->gpu.width,tex->gpu.height,(u8)available,GPU_RGBA8,GPU_TEX_2D,false};
+  C3D_TexInitParams params={tex->gpu.width,tex->gpu.height,(u8)available,tex->gpu.fmt,GPU_TEX_2D,false};
   if(!C3D_TexInitWithParams(&replacement,nullptr,params)){tex->lod_failed=true;return;}
   flush_draw();
   memcpy(replacement.data,tex->gpu.data,tex->gpu.size);
   replacement.param=tex->gpu.param;replacement.border=tex->gpu.border;
-  C3D_TexGenerateMipmap(&replacement,GPU_TEXFACE_2D);C3D_TexFlush(&replacement);
+  pica_generate_mipmaps(static_cast<uint8_t *>(replacement.data),replacement.width,replacement.height,available,replacement.fmt);
+  C3D_TexFlush(&replacement);
+  invalidate_bound_tex();
+  vram_demote_texture(tex);
   dispose(tex->gpu);tex->gpu=replacement;tex->levels=available;++texture_lod_promotions;
   texture_lod_extra_live+=extra;tex->lod_extra_bytes+=extra;
 }
@@ -496,10 +886,20 @@ static void apply_sampler(Texture *tex) {
   C3D_TexSetFilterMipmap(&tex->gpu, mip_filter == MIPMAP_LINEAR ? GPU_LINEAR
                                                                 : GPU_NEAREST);
   C3D_TexSetWrap(&tex->gpu, wrap(tex->cms), wrap(tex->cmt));
+  if (tex->in_vram) {
+    tex->vram.param = tex->gpu.param;
+    tex->vram.minLevel = tex->gpu.minLevel;
+    tex->vram.maxLevel = tex->gpu.maxLevel;
+    tex->vram.border = tex->gpu.border;
+  }
+  invalidate_bound_tex();
 }
 static void sampler(int tile, bool linear, uint32_t s, uint32_t t, bool mip) {
-  flush_draw();
   Texture *tex = texture(tile);
+  if (tex->ready && tex->linear == linear && tex->cms == s && tex->cmt == t &&
+      tex->requested_mips == mip)
+    return;
+  flush_draw();
   tex->linear = linear;
   tex->cms = s;
   tex->cmt = t;
@@ -509,40 +909,50 @@ static void sampler(int tile, bool linear, uint32_t s, uint32_t t, bool mip) {
 
 static void depth(bool test, bool write, bool compare, bool prim,
                   uint16_t mode) {
+  if(depth_state_valid && last_depth==test && last_depth_write==write &&
+     last_depth_compare==compare && last_depth_prim==prim && last_depth_mode==mode)return;
   flush_draw();
-  last_depth=test;
+  last_depth=test;last_depth_write=write;last_depth_compare=compare;
+  last_depth_prim=prim;last_depth_mode=mode;depth_state_valid=true;
   PicaDepthPlan plan;
   if (!pica_plan_depth(test, write, compare, prim, mode, &plan))
     unsupported("depth mode");
   sharp_depth=plan;sharp_depth_scale=-1;sharp_depth_bias=plan.bias;
+  depth_range_valid=true;last_depth_near=0.f;last_depth_far=plan.bias;
   C3D_DepthTest(plan.test, plan.compare ? (plan.inclusive?GPU_GEQUAL:GPU_GREATER) : GPU_ALWAYS,
                 plan.write ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
   C3D_DepthMap(true, -1.f, plan.bias);
 }
 
 static void depth_range(float near, float far) {
+  if(depth_range_valid && sharp_depth_scale==near-far && sharp_depth_bias==far)return;
   flush_draw();
   sharp_depth_scale=near-far;sharp_depth_bias=far;
+  depth_range_valid=true;last_depth_near=near;last_depth_far=far;
   C3D_DepthMap(true, near - far, far);
 }
 static void viewport(int x, int y, int w, int h) {
+  if(viewport_valid && last_viewport[0]==x && last_viewport[1]==y &&
+     last_viewport[2]==w && last_viewport[3]==h)return;
   flush_draw();
   last_viewport[0]=x;last_viewport[1]=y;last_viewport[2]=w;last_viewport[3]=h;
+  viewport_valid=true;
   // The LCD is physically rotated. Logical GL viewport axes exchange places.
-  C3D_SetViewport(y*top_sample_scale, 400 - x - w, h*top_sample_scale, w);
+  scene_view(x,y,w,h);
 }
 static void scissor(int x, int y, int w, int h) {
+  if(scissor_valid && last_scissor[0]==x && last_scissor[1]==y &&
+     last_scissor[2]==w && last_scissor[3]==h)return;
   flush_draw();
   last_scissor[0]=x;last_scissor[1]=y;last_scissor[2]=w;last_scissor[3]=h;
-  int left = std::clamp(y, 0, 240), right = std::clamp(y + h, 0, 240);
-  int bottom = std::clamp(400 - x - w, 0, 400),
-      top = std::clamp(400 - x, 0, 400);
-  C3D_SetScissor(GPU_SCISSOR_NORMAL, left*top_sample_scale, bottom, right*top_sample_scale, top);
+  scissor_valid=true;
+  scene_clip(x,y,w,h);
 }
 static void alpha(bool use, bool modulate) {
-  flush_draw();
-  last_blend=use;
   (void)modulate;
+  if(blend_valid && last_blend==use)return;
+  flush_draw();
+  last_blend=use;blend_valid=true;
   C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, use ? GPU_SRC_ALPHA : GPU_ONE,
                  use ? GPU_ONE_MINUS_SRC_ALPHA : GPU_ZERO, GPU_ONE,
                  GPU_ONE_MINUS_SRC_ALPHA);
@@ -726,6 +1136,9 @@ static void configure_signed_debris(MaterialSetup &built,const float constant[4]
 static unsigned byte(float v) {
   return unsigned(std::clamp(v, 0.f, 1.f) * 255.f + .5f);
 }
+static inline uint8_t u8_color(float v) {
+  return static_cast<uint8_t>(byte(v));
+}
 // A proof from the Fast3D packer, valid only during its synchronous draw.
 static bool uniform_fog_hint;
 static float uniform_fog_colour[3];
@@ -748,7 +1161,36 @@ extern "C" void native_pica_input_hint(unsigned uniform,unsigned alpha){uniform_
 
 extern "C" void native_pica_lod_hint(unsigned rgb,unsigned alpha){lod_rgb_hint=rgb;lod_alpha_hint=alpha;}
 static bool mesh_cache_enabled=getenv("EOG_DISABLE_GPU_MESH_CACHE")==nullptr;
-static void draw(float *buf, size_t floats, size_t triangles) {
+struct PicaRoomRoute {
+  PicaInputPlan plan{};
+  bool product=false;
+};
+static bool room_route(const CCFeatures &c,const PicaRoomDraw &room,PicaRoomRoute &route) {
+  route={};
+  auto row=[&](size_t i){return room.colors[i];};
+  if(c.num_inputs>=2 && (room.uniform_mask || room.lod_rgb)) {
+    float first[12]{};
+    for(unsigned i=0;i<room.input_count*(room.use_alpha?4u:3u);i++)
+      first[i]=native_unorm8(row(0)[i]);
+    if(pica_proven_inputs(c,first,0,room.uniform_mask,room.uniform_alpha,
+                          room.lod_rgb,room.lod_alpha,&route.plan))return true;
+  }
+  // Repeated corners cannot change a uniform or scalar proof. Work on
+  // unique slots, except for alpha products which are triangle-dependent.
+  if(pica_choose_inputs(row,room.vertices_used,c.num_inputs,c.opt_alpha,
+                        &route.plan,255,[](auto x,auto y){return x==y;}))return true;
+  if(!c.opt_alpha || !c.opt_2cyc || c.num_inputs!=2)return false;
+  for(unsigned i=0;i<room.count;i+=3) {
+    float triangle[24];
+    for(unsigned j=0;j<3;j++)for(unsigned k=0;k<8;k++)
+      triangle[j*8+k]=native_unorm8(row(room.indices[i+j])[k]);
+    if(!pica_alpha_product_plan(c,triangle,8,0,3,&route.plan))return false;
+  }
+  route.product=true;
+  return true;
+}
+static void draw(float *buf, size_t floats, size_t triangles);
+static void draw_batch(float *buf, size_t floats, size_t triangles,const PicaRoomDraw *room,const PicaRoomRoute *route) {
   DrawCost cost;
   if (!active || !in_frame)
     sysFatalError("Native PICA: draw outside frame/shader");
@@ -761,10 +1203,11 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   for (unsigned t = 0; t < 2; ++t)
     if (c.used_textures[t])
       stride += 2 + c.clamp[t][0] + c.clamp[t][1];
-  if (floats != stride * count || vertex_count + count > MAX_VERTICES)
+  const size_t active_vcount = world_palette_active ? world_vertex_count : vertex_count;
+  if ((!room && floats != stride * count) || active_vcount + count > MAX_VERTICES)
     sysFatalError("Native PICA: vertex layout/capacity");
   const float *const *refs=nullptr;
-  if(reference_vertices && reference_vertex_base) {
+  if(!room && reference_vertices && reference_vertex_base) {
     uintptr_t begin=reinterpret_cast<uintptr_t>(reference_vertex_base),at=reinterpret_cast<uintptr_t>(buf);
     if(at>=begin && (at-begin)%(stride*sizeof(float))==0) {
       size_t offset=(at-begin)/(stride*sizeof(float));
@@ -791,7 +1234,7 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   static const bool reuse_enabled=getenv("EOG_DISABLE_VERTEX_REUSE")==nullptr;
   // Split draws keep the original producer base. Integer range checks avoid
   // subtracting unrelated pointers for callers that do not provide IDs.
-  if(reuse_enabled && source_vertex_ids && source_vertex_base) {
+  if(!room && reuse_enabled && source_vertex_ids && source_vertex_base) {
     uintptr_t begin=reinterpret_cast<uintptr_t>(source_vertex_base),at=reinterpret_cast<uintptr_t>(buf);
     if(at>=begin && (at-begin)%(stride*sizeof(float))==0) {
       size_t offset=(at-begin)/(stride*sizeof(float));
@@ -804,6 +1247,7 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   // remains enabled only for model-space GPU submissions.
   bool indexed=indexed_enabled && gpu_world && !watch_scope && !c.opt_noise && draw_ids && world_indices &&
       world_index_count+count<=MAX_VERTICES && !(sharp_depth.test && sharp_depth.bias>0);
+  if(room)indexed=!room->clip_space;
   size_t first_index=world_index_count,unique_count=0;
   bool cacheable=mesh_cache_enabled && gpu_world && !world_palette_active && !refs && !indexed && !watch_scope && !c.opt_noise &&
       !(sharp_depth.test && sharp_depth.bias>0);
@@ -823,12 +1267,17 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   auto *cached=cacheable?mesh_cache.find(mesh_key,buf,mesh_hash):nullptr;
   if(camera_lod){mesh_camera_lod_draws++;if(cached)mesh_camera_lod_hits++;}
   PicaInputPlan proven_plan={};
-  bool proven=(!gpu_world || refs || indexed) && c.num_inputs>=2 && (uniform_input_hint || lod_rgb_hint) &&
+  bool proven=!room && (!gpu_world || refs || indexed) && c.num_inputs>=2 && (uniform_input_hint || lod_rgb_hint) &&
     pica_proven_inputs(c,vertex(0),input_offset,uniform_input_hint,alpha_uniform_hint,lod_rgb_hint,lod_alpha_hint,&proven_plan);
-  if(c.num_inputs>=2){if(proven)proven_input_draws++;else scanned_input_draws++;}
+  if(!room && c.num_inputs>=2){if(proven)proven_input_draws++;else scanned_input_draws++;}
   const u64 planning_start=measure_frame?svcGetSystemTick():0;
   bool mapped=false,alpha_product=false;
-  if(cached) {
+  if(room) {
+    inputs=route->plan;
+    alpha_product=route->product;
+    if(c.opt_fog)memcpy(fog_color,room->fog_color,sizeof fog_color);
+    mapped=true;
+  }else if(cached) {
     inputs=cached->inputs;alpha_product=cached->alpha_product;
     memcpy(fog_color,cached->fog_colour,sizeof fog_color);mapped=true;
   }else {
@@ -865,10 +1314,13 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   if(c.opt_noise && !pica_plan_noise(c,inputs.scalar>=0,&noise))
     unsupported("noise texture/stage capacity");
   float constant[4] = {1, 1, 1, 1};
-  if (inputs.constant >= 0)
+  if(room && inputs.constant>=0) {
+    for(unsigned k=0;k<channels;k++)
+      constant[k]=native_unorm8(room->colors[0][inputs.constant*channels+k]);
+  }else if (inputs.constant >= 0)
     memcpy(constant, vertex(0) + input_offset + inputs.constant * channels,
            channels * sizeof(float));
-  if (!active->colors_logged) {
+  if (!room && !active->colors_logged) {
     active->colors_logged = true;
     sysLogPrintf(2,"PICA color plan %llx/%x: primary=%d constant=%d scalar=%d fogRGB=%.3f,%.3f,%.3f",
                  (unsigned long long)active->id0,active->id1,inputs.primary,
@@ -897,6 +1349,11 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   for(unsigned t=0;t<2;t++)if(c.used_textures[t]) {
     draw_textures[t]=texture(t);
     if(!draw_textures[t]->ready)sysFatalError("Native PICA: uninitialized texture");
+    draw_textures[t]->last_used_frame=frame_count;
+#ifdef __3DS__
+    if(vram_cache_enabled() && !draw_textures[t]->in_vram)
+      pending_vram_queue.enqueue(selected[t],draw_textures[t]->vram_queued);
+#endif
     ensure_texture_lods(draw_textures[t]);
     unsigned forced=std::min(texture_lod_level,draw_textures[t]->levels);
     unsigned maximum=forced?forced:draw_textures[t]->requested_mips && mip_filter!=MIPMAP_DISABLED?draw_textures[t]->levels:0;
@@ -907,7 +1364,7 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   ++texture_lod_draws[texture_lod_level];
   const uint64_t *attribute_ids=nullptr;
   static const bool attribute_reuse=getenv("EOG_DISABLE_STATIC_ATTRIBUTES")==nullptr;
-  if(attribute_reuse && (!gpu_world || refs) && !watch_scope && !c.opt_noise && !alpha_product && attribute_source_ids && attribute_source_base) {
+  if(!room && attribute_reuse && !world_palette_active && (!gpu_world || refs) && !watch_scope && !c.opt_noise && !alpha_product && attribute_source_ids && attribute_source_base) {
     uintptr_t begin=reinterpret_cast<uintptr_t>(attribute_source_base),at=reinterpret_cast<uintptr_t>(buf);
     if(at>=begin && (at-begin)%(stride*sizeof(float))==0) {
       size_t offset=(at-begin)/(stride*sizeof(float));
@@ -927,92 +1384,193 @@ static void draw(float *buf, size_t floats, size_t triangles) {
     }
     attribute_context=static_attributes.context(key);
   }
-  PicaRetainedMesh::Key retained_key={retained_token,draw_ids?unsigned(draw_ids-source_vertex_ids):0,mesh_key,inputs,alpha_product};
+  PicaRetainedMesh::Key retained_key={retained_token,draw_ids?unsigned(draw_ids-source_vertex_ids):0,mesh_key,inputs,alpha_product,world_lit_active};
   retainable=retainable && !alpha_product;
   auto *retained=retainable?retained_meshes.find(retained_key,retained_stream_enabled()):nullptr;
   if(retained) {
     for(unsigned i=0;i<retained->vertices;i++) {
       const float *p=vertex(retained->corners[i]);auto &v=retained->gpu[i];
-      v.pos[3]=float(world_palette_row);
-      if(c.opt_fog)v.uv[2][1]=pica_lookup_t(pica_ramp_coordinate(p[fog_offset+3]));
+      v.pos[3]=int16_t(world_palette_row);
+      if(c.opt_fog)v.uv2[1]=s16_uv2(pica_lookup_t(pica_ramp_coordinate(p[fog_offset+3])));
       const float *col=p+input_offset;
-      if(c.num_inputs)memcpy(v.color,col+inputs.primary*channels,channels*sizeof(float));
+      if(!world_lit_active && c.num_inputs) {
+        const float *pc=col+inputs.primary*channels;
+        v.color[0]=u8_color(pc[0]);v.color[1]=u8_color(pc[1]);v.color[2]=u8_color(pc[2]);
+        if(c.opt_alpha)v.color[3]=u8_color(pc[3]);
+      }
       if(c.opt_alpha) {
         int alpha=inputs.primary_alpha>=0?inputs.primary_alpha:inputs.primary;
-        if(alpha>=0)v.color[3]=col[alpha*channels+3];
+        if(alpha>=0)v.color[3]=u8_color(col[alpha*channels+3]);
       }
-      if(inputs.scalar>=0)v.uv[2][0]=pica_ramp_coordinate(col[inputs.scalar*channels]);
+      if(inputs.scalar>=0)v.uv2[0]=s16_uv2(pica_ramp_coordinate(col[inputs.scalar*channels]));
     }
     retained_meshes.dirty(*retained);
   }
-  if(!cached && !retained)for (size_t i = 0; i < count; ++i) {
-    const float *p = vertex(i);
-    Vertex &v = vertices[vertex_count + (indexed?unique_count:i)];
-    uint64_t source_id=draw_ids?draw_ids[i]:0;
-    ConvertedVertexSlot *slot=source_id?&converted_slots[(source_id-1)&127]:nullptr;
-    if(slot && slot->id==source_id && slot->index>=vertex_count && slot->index<vertex_count+(indexed?unique_count:i)) {
-      if(indexed){world_indices[first_index+i]=slot->index;indexed_saved++;}
-      else v=vertices[slot->index];
-      ++converted_reused;continue;
-    }
-    size_t output_vertex=vertex_count+(indexed?unique_count++:i);
-    if(indexed)world_indices[first_index+i]=output_vertex;
-    if(slot){slot->id=source_id;slot->index=output_vertex;}
-    ++converted_built;
-    uint64_t attribute_id=attribute_ids?attribute_ids[i]:0;
-    if(attribute_id && static_attributes.read(attribute_id,attribute_context,v)) {
-      memcpy(v.pos,p,16);
-      if(world_palette_active)v.pos[3]=float(world_palette_row);
-      else if(!gpu_world)v.pos[2]=(p[2]-p[3])*.5f;
-      if(c.opt_fog)v.uv[2][1]=pica_lookup_t(pica_ramp_coordinate(p[fog_offset+3]));
-      const float *col=p+input_offset;
-      if(lod_rgb_hint&(1u<<inputs.primary))memcpy(v.color,col+inputs.primary*channels,3*sizeof(float));
-      if(c.opt_alpha) {
-        int alpha=inputs.primary_alpha>=0?inputs.primary_alpha:inputs.primary;
-        if(lod_alpha_hint&(1u<<alpha))v.color[3]=col[alpha*channels+3];
+  if(room) {
+    auto attributes=[&](auto &v,unsigned i) {
+      memcpy(v.uv,room->vertices[i].uv,sizeof v.uv);
+      v.uv2[0]=v.uv2[1]=0;
+      const uint8_t *color=room->colors[i];
+      memset(v.color,255,sizeof v.color);
+      if(c.num_inputs) {
+        memcpy(v.color,color+inputs.primary*channels,channels);
+        if(c.opt_alpha && inputs.primary_alpha>=0)
+          v.color[3]=color[inputs.primary_alpha*channels+3];
+        if(alpha_product)v.color[3]=u8_color(native_unorm8(color[3])*native_unorm8(color[7]));
+        if(inputs.scalar>=0)
+          v.uv2[0]=s16_uv2(pica_ramp_coordinate(native_unorm8(color[inputs.scalar*channels])));
       }
-      if(inputs.scalar>=0 && (lod_rgb_hint&(1u<<inputs.scalar)))v.uv[2][0]=pica_ramp_coordinate(col[inputs.scalar*channels]);
-      continue;
-    }
-    memcpy(v.pos, p, 16);
-    if(world_palette_active)v.pos[3]=float(world_palette_row);
-    else if(!gpu_world)v.pos[2]=(p[2]-p[3])*.5f;
-    p += 4;
-    for (unsigned t = 0; t < 3; ++t)
-      v.uv[t][0] = v.uv[t][1] = 0;
-    for (unsigned t = 0; t < 2; ++t)
-      if (c.used_textures[t]) {
-        float u = *p++, vv = *p++;
-        if (c.clamp[t][0])
-          u = std::clamp(u, 0.f, *p++);
-        if (c.clamp[t][1])
-          vv = std::clamp(vv, 0.f, *p++);
-        Texture *tex=draw_textures[t];
-        v.uv[t][0] = pica_texture_scaled(u,tex->width,inv_width[t]);
-        v.uv[t][1] = 1.f-pica_texture_scaled(vv,tex->height,inv_height[t]);
+      for(unsigned t=0;t<2;t++)if(c.used_textures[t]) {
+        const Texture *tex=draw_textures[t];
+        v.uv[t][0]=pica_texture_scaled(v.uv[t][0],tex->width,inv_width[t]);
+        v.uv[t][1]=1.f-pica_texture_scaled(v.uv[t][1],tex->height,inv_height[t]);
       }
-    if (c.opt_fog) {
-      v.uv[2][1] = pica_lookup_t(pica_ramp_coordinate(p[3]));
+      if(c.opt_fog)v.uv2[1]=s16_uv2(pica_lookup_t(pica_ramp_coordinate(room->fog[i])));
+    };
+    if(room->clip_space) {
+      for(unsigned i=0;i<count;i++) {
+        unsigned src=room->indices[i];
+        auto &v=vertices[vertex_count+i];
+        memcpy(v.pos,room->clip[src],sizeof v.pos);
+        v.pos[2]=(v.pos[2]-v.pos[3])*.5f;
+        attributes(v,src);
+      }
+    }else {
+      unique_count=room->vertices_used;
+      for(unsigned i=0;i<unique_count;i++) {
+        auto &v=world_vertices[world_vertex_count+i];
+        memcpy(v.pos,room->vertices[i].pos,sizeof v.pos);
+        v.pos[3]=int16_t(world_palette_row);
+        attributes(v,i);
+      }
+      for(unsigned i=0;i<count;i++)world_indices[first_index+i]=uint16_t(world_vertex_count+room->indices[i]);
+      indexed_saved+=count-unique_count;
+    }
+  }else if(!cached && !retained) {
+    if(world_palette_active) {
+      for (size_t i = 0; i < count; ++i) {
+        const float *p = vertex(i);
+        WorldVertex &v = world_vertices[world_vertex_count + (indexed?unique_count:i)];
+        uint64_t source_id=draw_ids?draw_ids[i]:0;
+        ConvertedVertexSlot *slot=source_id?&converted_slots[(source_id-1)&127]:nullptr;
+        if(slot && slot->id==source_id && slot->index>=world_vertex_count && slot->index<world_vertex_count+(indexed?unique_count:i)) {
+          if(indexed){world_indices[first_index+i]=slot->index;indexed_saved++;}
+          else v=world_vertices[slot->index];
+          ++converted_reused;continue;
+        }
+        size_t output_vertex=world_vertex_count+(indexed?unique_count++:i);
+        if(indexed)world_indices[first_index+i]=output_vertex;
+        if(slot){slot->id=source_id;slot->index=output_vertex;}
+        ++converted_built;
+        v.pos[0]=s16_pos(p[0]);
+        v.pos[1]=s16_pos(p[1]);
+        v.pos[2]=s16_pos(p[2]);
+        v.pos[3]=int16_t(world_palette_row);
+        p += 4;
+        v.uv[0][0]=v.uv[0][1]=v.uv[1][0]=v.uv[1][1]=0.f;
+        v.uv2[0]=v.uv2[1]=0;
+        for (unsigned t = 0; t < 2; ++t)
+          if (c.used_textures[t]) {
+            float u = *p++, vv = *p++;
+            if (c.clamp[t][0])
+              u = std::clamp(u, 0.f, *p++);
+            if (c.clamp[t][1])
+              vv = std::clamp(vv, 0.f, *p++);
+            Texture *tex=draw_textures[t];
+            v.uv[t][0] = pica_texture_scaled(u,tex->width,inv_width[t]);
+            v.uv[t][1] = 1.f-pica_texture_scaled(vv,tex->height,inv_height[t]);
+          }
+        if (c.opt_fog) {
+          v.uv2[1] = s16_uv2(pica_lookup_t(pica_ramp_coordinate(p[3])));
+          p += 4;
+        }
+        v.color[0]=v.color[1]=v.color[2]=v.color[3]=255;
+        if (c.num_inputs) {
+          const float *pc=p+inputs.primary*channels;
+          v.color[0]=u8_color(pc[0]);v.color[1]=u8_color(pc[1]);v.color[2]=u8_color(pc[2]);
+          if(c.opt_alpha)v.color[3]=u8_color(pc[3]);
+        }
+        if (c.opt_alpha && inputs.primary_alpha>=0)
+          v.color[3]=u8_color(p[inputs.primary_alpha*channels+3]);
+        if(alpha_product)v.color[3]=u8_color(p[3]*p[7]);
+        if (inputs.scalar >= 0) {
+          v.uv2[0] = s16_uv2(pica_ramp_coordinate(p[inputs.scalar * channels]));
+        }
+      }
+    } else for (size_t i = 0; i < count; ++i) {
+      const float *p = vertex(i);
+      Vertex &v = vertices[vertex_count + (indexed?unique_count:i)];
+      uint64_t source_id=draw_ids?draw_ids[i]:0;
+      ConvertedVertexSlot *slot=source_id?&converted_slots[(source_id-1)&127]:nullptr;
+      if(slot && slot->id==source_id && slot->index>=vertex_count && slot->index<vertex_count+(indexed?unique_count:i)) {
+        if(indexed){world_indices[first_index+i]=slot->index;indexed_saved++;}
+        else v=vertices[slot->index];
+        ++converted_reused;continue;
+      }
+      size_t output_vertex=vertex_count+(indexed?unique_count++:i);
+      if(indexed)world_indices[first_index+i]=output_vertex;
+      if(slot){slot->id=source_id;slot->index=output_vertex;}
+      ++converted_built;
+      uint64_t attribute_id=attribute_ids?attribute_ids[i]:0;
+      if(attribute_id && static_attributes.read(attribute_id,attribute_context,v)) {
+        memcpy(v.pos,p,16);
+        if(!gpu_world)v.pos[2]=(p[2]-p[3])*.5f;
+        if(c.opt_fog)v.uv2[1]=s16_uv2(pica_lookup_t(pica_ramp_coordinate(p[fog_offset+3])));
+        const float *col=p+input_offset;
+        if(lod_rgb_hint&(1u<<inputs.primary)) {
+          const float *pc=col+inputs.primary*channels;
+          v.color[0]=u8_color(pc[0]);v.color[1]=u8_color(pc[1]);v.color[2]=u8_color(pc[2]);
+        }
+        if(c.opt_alpha) {
+          int alpha=inputs.primary_alpha>=0?inputs.primary_alpha:inputs.primary;
+          if(lod_alpha_hint&(1u<<alpha))v.color[3]=u8_color(col[alpha*channels+3]);
+        }
+        if(inputs.scalar>=0 && (lod_rgb_hint&(1u<<inputs.scalar)))v.uv2[0]=s16_uv2(pica_ramp_coordinate(col[inputs.scalar*channels]));
+        continue;
+      }
+      memcpy(v.pos, p, 16);
+      if(!gpu_world)v.pos[2]=(p[2]-p[3])*.5f;
       p += 4;
+      v.uv[0][0]=v.uv[0][1]=v.uv[1][0]=v.uv[1][1]=0.f;
+      v.uv2[0]=v.uv2[1]=0;
+      for (unsigned t = 0; t < 2; ++t)
+        if (c.used_textures[t]) {
+          float u = *p++, vv = *p++;
+          if (c.clamp[t][0])
+            u = std::clamp(u, 0.f, *p++);
+          if (c.clamp[t][1])
+            vv = std::clamp(vv, 0.f, *p++);
+          Texture *tex=draw_textures[t];
+          v.uv[t][0] = pica_texture_scaled(u,tex->width,inv_width[t]);
+          v.uv[t][1] = 1.f-pica_texture_scaled(vv,tex->height,inv_height[t]);
+        }
+      if (c.opt_fog) {
+        v.uv2[1] = s16_uv2(pica_lookup_t(pica_ramp_coordinate(p[3])));
+        p += 4;
+      }
+      if(c.opt_noise) {
+        if(v.pos[3]<=0) unsupported("noise overlay behind the camera");
+        float x=(v.pos[0]/v.pos[3]*.5f+.5f)*400.f;
+        float y=(.5f-v.pos[1]/v.pos[3]*.5f)*240.f;
+        float nu=(x+float((frame_count*73u)&255u))/256.f;
+        float nv=1.f-(y+float((frame_count*151u)&255u))/256.f;
+        if(noise.texture==2){v.uv2[0]=s16_uv2(nu);v.uv2[1]=s16_uv2(nv);}
+        else{v.uv[noise.texture][0]=nu;v.uv[noise.texture][1]=nv;}
+      }
+      v.color[0]=v.color[1]=v.color[2]=v.color[3]=255;
+      if (c.num_inputs) {
+        const float *pc=p+inputs.primary*channels;
+        v.color[0]=u8_color(pc[0]);v.color[1]=u8_color(pc[1]);v.color[2]=u8_color(pc[2]);
+        if(c.opt_alpha)v.color[3]=u8_color(pc[3]);
+      }
+      if (c.opt_alpha && inputs.primary_alpha>=0)
+        v.color[3]=u8_color(p[inputs.primary_alpha*channels+3]);
+      if(alpha_product)v.color[3]=u8_color(p[3]*p[7]);
+      if (inputs.scalar >= 0) {
+        v.uv2[0] = s16_uv2(pica_ramp_coordinate(p[inputs.scalar * channels]));
+      }
+      if(attribute_id)static_attributes.write(attribute_id,attribute_context,v);
     }
-    if(c.opt_noise) {
-      if(v.pos[3]<=0) unsupported("noise overlay behind the camera");
-      float x=(v.pos[0]/v.pos[3]*.5f+.5f)*400.f;
-      float y=(.5f-v.pos[1]/v.pos[3]*.5f)*240.f;
-      v.uv[noise.texture][0]=(x+float((frame_count*73u)&255u))/256.f;
-      v.uv[noise.texture][1]=1.f-(y+float((frame_count*151u)&255u))/256.f;
-    }
-    for (float &a : v.color)
-      a = 1;
-    if (c.num_inputs)
-      memcpy(v.color, p + inputs.primary * channels, channels * sizeof(float));
-    if (c.opt_alpha && inputs.primary_alpha>=0)
-      v.color[3]=p[inputs.primary_alpha*channels+3];
-    if(alpha_product)v.color[3]=p[3]*p[7];
-    if (inputs.scalar >= 0) {
-      v.uv[2][0] = pica_ramp_coordinate(p[inputs.scalar * channels]);
-    }
-    if(attribute_id)static_attributes.write(attribute_id,attribute_context,v);
   }
   if(cpu_world_hint && !gpu_world)++cpu_array_draws;
   // Stage cached model parts into the common immutable frame stream. This
@@ -1022,19 +1580,19 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   bool streamed_hit=streamed && retained;
   if(streamed && retained) {
     unique_count=retained->vertices;
-    memcpy(vertices+vertex_count,retained->gpu,unique_count*sizeof(Vertex));
-    for(size_t i=0;i<count;i++)world_indices[first_index+i]=uint16_t(vertex_count+retained->indices[i]);
+    memcpy(world_vertices+world_vertex_count,retained->gpu,unique_count*sizeof(WorldVertex));
+    for(size_t i=0;i<count;i++)world_indices[first_index+i]=uint16_t(world_vertex_count+retained->indices[i]);
     retained=nullptr;++retained_streamed_parts;
   }
   size_t written_count=retained?0:indexed?unique_count:count;
   if(indexed && !retained){world_index_count+=count;indexed_draws++;}
-  if(retainable && !retained && !streamed_hit)retained=retained_meshes.store(retained_key,vertices+vertex_count,unique_count,world_indices+first_index,vertex_count);
+  if(retainable && !retained && !streamed_hit)retained=retained_meshes.store(retained_key,world_vertices+world_vertex_count,unique_count,world_indices+first_index,world_vertex_count);
   if(streamed && retained){retained=nullptr;++retained_streamed_parts;}
   if(cacheable && !cached)cached=mesh_cache.store(mesh_key,mesh_hash,buf,vertices+vertex_count,inputs,alpha_product,fog_color);
-  ++draw_calls;if(gpu_world)++gpu_world_draws;
+  ++draw_calls;if(gpu_world){++gpu_world_draws;if(world_lit_active)++gpu_world_lit_draws;}
   if(!gpu_world && !retained && frame_count%120==0)for(size_t i=0;i<written_count;++i) {
     const Vertex &v=vertices[vertex_count+i];
-    if(v.color[0]>.1f || v.color[1]>.1f || v.color[2]>.1f)++bright_vertices;
+    if(v.color[0]>25 || v.color[1]>25 || v.color[2]>25)++bright_vertices;
     near_vertices+=v.pos[2]<-v.pos[3];far_vertices+=v.pos[2]>0;behind_vertices+=v.pos[3]<=0;
     if(v.pos[3]>0 && std::fabs(v.pos[0])<=v.pos[3] && std::fabs(v.pos[1])<=v.pos[3] && v.pos[2]>=-v.pos[3] && v.pos[2]<=0)++clip_vertices;
   }
@@ -1070,7 +1628,7 @@ static void draw(float *buf, size_t floats, size_t triangles) {
   }
   if(sharp_depth.test && sharp_depth.bias>0)for(size_t i=0;i+2<count;i+=3) {
     Vertex *tri=vertices+vertex_count+i;
-    float offset=pica_decal_slope(tri[0].pos,tri[1].pos,tri[2].pos,last_viewport[2],last_viewport[3],true);
+    float offset=pica_decal_slope(tri[0].pos,tri[1].pos,tri[2].pos,last_viewport[2]*(top_wide_mode?2:1),last_viewport[3],true);
     for(unsigned j=0;j<3;j++)tri[j].pos[2]-=offset*tri[j].pos[3];
   }
   PicaDrawState state={};state.tev=key;
@@ -1086,9 +1644,12 @@ static void draw(float *buf, size_t floats, size_t triangles) {
     state.colours[2]|=(kind==2?byte(constant[3]):kind==1?255u:0u)<<24;
   }
   for(unsigned t=0;t<2;t++)state.textures[t]=c.used_textures[t]?selected[t]:0;
-  if(!cached && !retained && pending_indexed==indexed && pending_draw.extendable(state,indexed?first_index:vertex_count)) {
+  const size_t base_vertex=world_palette_active?world_vertex_count:vertex_count;
+  if(!cached && !retained && pending_indexed==indexed && pending_draw.extendable(state,indexed?first_index:base_vertex)) {
     pending_draw.count+=count;++merged_draws;
-    vertex_count+=written_count;triangle_count+=triangles;return;
+    if(world_palette_active)world_vertex_count+=written_count;
+    else vertex_count+=written_count;
+    triangle_count+=triangles;return;
   }
   flush_draw();
   if(!c.opt_noise && tev_valid && pica_tev_same(key,tev_key))++tev_reuses;
@@ -1116,67 +1677,147 @@ static void draw(float *buf, size_t floats, size_t triangles) {
     C3D_TexEnv *env=C3D_GetTexEnv(noise.last);
     C3D_TexEnvSrc(env,C3D_Alpha,GPU_PREVIOUS,GPU_PREVIOUS_BUFFER);
     C3D_TexEnvFunc(env,C3D_Alpha,GPU_MODULATE);
-    C3D_TexBind(noise.texture,&noise_samples[noise.scales-2]);
+    bind_tex(noise.texture,&noise_samples[noise.scales-2]);
   }
   C3D_AlphaTest(c.opt_texture_edge || c.opt_alpha_threshold, GPU_GREATER,
                 c.opt_texture_edge ? 127 : 0);
   for (unsigned t = 0; t < 2; ++t)
     if (c.used_textures[t])
-      C3D_TexBind(t, &texture(t)->gpu);
+      bind_tex(t, active_tex(texture(t)));
   if (inputs.scalar >= 0 || c.opt_fog)
-    C3D_TexBind(2, &scalar_ramp);
+    bind_tex(2, scalar_ramp_tex());
   if(retained) {
     C3D_SetBufInfo(&retained->buffer);pending_draw.begin(state,0,count);
-    pending_indexed=true;pending_elements=retained->indices;flush_draw();C3D_SetBufInfo(&top_buffer);
+    pending_indexed=true;pending_elements=retained->indices;flush_draw();
+    C3D_SetBufInfo(world_palette_active?&world_buffer:&top_buffer);
   }else if(cached) {
     // Prior draws were flushed above before changing the GPU buffer base.
     C3D_SetBufInfo(&cached->buffer);pending_draw.begin(state,0,count);flush_draw();
-    C3D_SetBufInfo(&top_buffer);
-  }else {pending_draw.begin(state,indexed?first_index:vertex_count,count);pending_indexed=indexed;}
-  vertex_count += written_count;
+    C3D_SetBufInfo(world_palette_active?&world_buffer:&top_buffer);
+  }else {pending_draw.begin(state,indexed?first_index:base_vertex,count);pending_indexed=indexed;}
+  if(world_palette_active)world_vertex_count += written_count;
+  else vertex_count += written_count;
   triangle_count += triangles;
+}
+static void draw(float *buf, size_t floats, size_t triangles) {
+  draw_batch(buf,floats,triangles,nullptr,nullptr);
+}
+extern "C" int native_pica_room_draw(const PicaRoomDraw *room) {
+  static const bool enabled=getenv("EOG_DISABLE_GPU_INDICES")==nullptr &&
+      getenv("EOG_DISABLE_VERTEX_REUSE")==nullptr;
+  if(!enabled || !active || !in_frame || watch_scope || reticle_scope ||
+     retained_token || (sharp_depth.test && sharp_depth.bias>0) ||
+     !room || !room->count || room->count>192 || room->count%3 ||
+     !room->vertices_used || room->vertices_used>32 || room->vertices_used>room->count)return 0;
+  if(room->clip_space) {
+    if(gpu_world || !vertices || vertex_count+room->count>MAX_VERTICES)return 0;
+  }else if(!gpu_world || !world_palette_active || !world_vertices || !world_indices ||
+           world_index_count+room->count>MAX_VERTICES || world_vertex_count+room->count>MAX_VERTICES)return 0;
+  const auto &c=active->cc;
+  if(c.opt_noise || c.opt_grayscale || c.opt_blur || c.num_inputs>3 ||
+     unsigned(c.num_inputs)!=room->input_count || (!room->clip_space && world_lit_active!=room->lit) ||
+     c.opt_alpha!=room->use_alpha || c.opt_fog!=room->use_fog ||
+     (unsigned(c.used_textures[0]) | (unsigned(c.used_textures[1])<<1))!=room->texture_mask)return 0;
+  for(unsigned i=0;i<room->count;i++)if(room->indices[i]>=room->vertices_used)return 0;
+  PicaRoomRoute route;
+  if(room_route(c,*room,route)) {
+    draw_batch(nullptr,0,room->count/3,room,&route);
+    return 1;
+  }
+  // A changing constant may force per-triangle plans. Validate every part
+  // before submitting any part so a fallback never draws the same face twice.
+  if(room->count<=3)return 0;
+  static PicaRoomRoute routes[64];
+  PicaRoomDraw part{};
+  part.clip_space=room->clip_space;
+  part.input_count=room->input_count;
+  part.texture_mask=room->texture_mask;
+  part.use_alpha=room->use_alpha;part.use_fog=room->use_fog;part.lit=room->lit;
+  memcpy(part.fog_color,room->fog_color,sizeof part.fog_color);
+  part.vertices_used=part.count=3;
+  auto slice=[&](unsigned at){
+    for(unsigned j=0;j<3;j++) {
+      unsigned src=room->indices[at+j];
+      part.indices[j]=j;
+      part.vertices[j]=room->vertices[src];
+      if(part.clip_space)memcpy(part.clip[j],room->clip[src],sizeof part.clip[j]);
+      part.fog[j]=room->fog[src];
+      memcpy(part.colors[j],room->colors[src],sizeof part.colors[j]);
+    }
+  };
+  for(unsigned i=0;i<room->count;i+=3) {
+    slice(i);
+    if(!room_route(c,part,routes[i/3]))return 0;
+  }
+  for(unsigned i=0;i<room->count;i+=3) {
+    slice(i);
+    draw_batch(nullptr,0,1,&part,&routes[i/3]);
+  }
+  return 1;
 }
 /* This operation is always outside a C3D frame. Output replacement waits
  * for the previous GPU transfer before any old framebuffer is freed. Keep
  * both old eyes intact until both new allocations have succeeded. */
-static void invalidate_stereo_depth(){depth_frame.usable=false;auto_convergence.reset();aim_depth.reset();world_convergence=native_stereo_options::convergence(native_setting_stereo_convergence());reticle_shift=0;}
-static void discard_stereo_snapshot(){depth_frame.usable=false;}
-static bool configure_top_samples(int scale) {
+static void invalidate_stereo_depth(){depth_frame.usable=false;prev_depth_snapshot.frame.usable=false;prev_depth_snapshot.pending=false;auto_convergence.reset();aim_depth.reset();world_convergence=native_stereo_options::convergence(native_setting_stereo_convergence());reticle_shift=0;}
+static void discard_stereo_snapshot(){depth_frame.usable=false;prev_depth_snapshot.frame.usable=false;prev_depth_snapshot.pending=false;}
+static bool configure_top_samples(int scale,bool fast_color=false,bool wide=false) {
+  if(wide)scale=1;
   discard_stereo_snapshot();
-  C3D_RenderTarget *left=C3D_RenderTargetCreate(240*scale,400,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+#ifdef __3DS__
+  if (vram_stats.live_count > 0 || !retired_vram[0].empty() || !retired_vram[1].empty()) {
+    if (target && target->linked)
+      C3D_RenderTargetSetOutput(target, target->screen, target->side, target->transferFlags);
+    vram_evict_all();
+  }
+#endif
+  const GPU_COLORBUF fmt=fast_color?GPU_RB_RGB565:GPU_RB_RGBA8;
+  C3D_RenderTarget *left=C3D_RenderTargetCreate(240*scale,wide?800:400,fmt,GPU_RB_DEPTH24_STENCIL8);
   if(!left)return false;
-  C3D_RenderTarget *right=C3D_RenderTargetCreate(240*scale,400,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
-  if(!right){C3D_RenderTargetDelete(left);return false;}
-  const unsigned flags=top_output_flags|GX_TRANSFER_SCALING(scale==2?GX_TRANSFER_SCALE_X:GX_TRANSFER_SCALE_NO);
+  C3D_RenderTarget *right=wide?nullptr:C3D_RenderTargetCreate(240*scale,400,fmt,GPU_RB_DEPTH24_STENCIL8);
+  if(!wide && !right){C3D_RenderTargetDelete(left);return false;}
+#ifdef __3DS__
+  gfxSetWide(wide);
+#endif
+  const unsigned flags=(top_output_flags&~GX_TRANSFER_IN_FORMAT(7))|
+    GX_TRANSFER_IN_FORMAT(fast_color?GX_TRANSFER_FMT_RGB565:GX_TRANSFER_FMT_RGBA8)|
+    GX_TRANSFER_SCALING(scale==2?GX_TRANSFER_SCALE_X:GX_TRANSFER_SCALE_NO);
   C3D_RenderTargetSetOutput(left,GFX_TOP,GFX_LEFT,flags);
-  C3D_RenderTargetSetOutput(right,GFX_TOP,GFX_RIGHT,flags);
+  if(right)C3D_RenderTargetSetOutput(right,GFX_TOP,GFX_RIGHT,flags);
   if(target)C3D_RenderTargetDelete(target);
   if(right_target)C3D_RenderTargetDelete(right_target);
-  target=left;right_target=right;top_sample_scale=scale;
-  sysLogPrintf(2,"Top AA: %s; each eye renders %dx%d -> 400x240",scale==2?"3DS 2x hardware downsample":"off",400,240*scale);
+  target=left;right_target=right;top_sample_scale=scale;top_fast_color=fast_color;top_wide_mode=wide;
+  sysLogPrintf(2,"Top output: %s (%s); renders %dx%d -> %dx240",wide?"native 800x240 wide":scale==2?"3DS 2x hardware downsample":"off",fast_color?"RGB565":"RGBA8",wide?800:400,240*scale,wide?800:400);
   return true;
 }
 #include "pica_sharpness.h"
-static void update_sharp_targets(int samples,int strength) {
+static void update_sharp_targets(int samples,int strength,bool fast_color=false,bool wide=false) {
+  if(wide)samples=1;
   post_vignette=native_setting_vignette();post_vignette_mode=native_setting_vignette_mode();post_bloom=native_setting_bloom();post_grain=native_setting_grain();
   bool wanted=strength || post_vignette || post_bloom || post_grain || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active;
-  if(wanted==sharp_enabled && samples==top_sample_scale){sharp_strength=strength;return;}
+  if(wanted==sharp_enabled && samples==top_sample_scale && fast_color==top_fast_color && wide==top_wide_mode){sharp_strength=strength;return;}
   if(!wanted && !sharp_enabled)return; // AA-only path remains unchanged.
   // Rebuild the small watch target last too. Keeping it in the middle of
   // either VRAM bank leaves holes too small for a padded scene surface.
   watch_end_output();
   if(watch_target){C3D_RenderTargetDelete(watch_target);watch_target=nullptr;}
   sharp_release_targets();
-  if(wanted && sharp_create_targets(samples)) {
+  vram_evict_all();
+  if(wanted && sharp_create_targets(samples,fast_color,wide)) {
     watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
     if(watch_target) {
-    sharp_strength=strength;sysLogPrintf(2,"Sharpness enabled: strength=%d samples=%d",strength,samples);return;
+    sharp_strength=strength;sysLogPrintf(2,"Sharpness enabled: strength=%d samples=%d wide=%d (%s)",strength,samples,wide?1:0,fast_color?"RGB565":"RGB8");return;
     }
   }
   sharp_release_targets();native_setting_set_stereo_ghost_contrast(100);native_setting_set_stereo_black_floor(0);native_setting_set_sharpness(0);native_setting_set_vignette(0);native_setting_set_bloom(0);native_setting_set_grain(0);sharp_strength=post_vignette=post_bloom=post_grain=0;
-  if(!configure_top_samples(samples)) {
-    if(samples==1 || !configure_top_samples(1))sysFatalError("Native PICA: cannot restore screen targets");
-    native_setting_set_aa(0);
+  if(!configure_top_samples(samples,fast_color,wide)) {
+    if(!wide || !configure_top_samples(samples,fast_color,false)) {
+      if(samples==1 || !configure_top_samples(1,fast_color,false)) {
+        if(!fast_color || !configure_top_samples(1,false,false))sysFatalError("Native PICA: cannot restore screen targets");
+        native_setting_set_fast_color(0);
+      }
+      native_setting_set_aa(top_sample_scale==2);
+    }
+    if(!top_wide_mode && wide)native_setting_set_wide_mode(0);
   }
   watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
   if(!watch_target)sysFatalError("Native PICA: cannot restore watch target");
@@ -1197,10 +1838,35 @@ static void queue_stereo_depth(){
 #endif
  unsigned bytes=depth_frame.width*depth_frame.height*4;
  if(!bytes || bytes>DEPTH_COPY_CAPACITY){depth_frame.usable=false;return;}
- mesh_cache.flush();retained_meshes.flush();
- GSPGPU_FlushDataCache(vertices,vertex_count*sizeof(Vertex));
- if(world_index_count)GSPGPU_FlushDataCache(world_indices,world_index_count*sizeof(uint16_t));
- C3D_FrameSplit(0);
+#ifdef __3DS__
+ if(deferred_recording) {
+  if(!deferred_queue.can_push(2)) {
+   exit_deferred_to_sync();
+  } else {
+   C3Di_UpdateContext();
+   u32 *list=nullptr;u32 words=0;
+   if(C3Di_SplitFrame(&list,&words) && list && words) {
+    const unsigned slot=frame_ring.current();
+    const u32 end_word=u32((list+words)-deferred_cmdbuf[slot]);
+    if(end_word>deferred_words_used)deferred_words_used=end_word;
+    deferred_queue.push_cmdlist(list,words);
+   }
+   deferred_queue.push_copy_depth(depth_frame.target->frameBuf.depthBuf,bytes);
+   depth_frame.pixels=depth_copy;depth_frame.bytes=bytes;depth_copied=true;
+   return;
+  }
+ }
+ if(stereo_replay_active) {
+  if(stereo_replay_count+2>=MAX_STEREO_REPLAY_OPS)finish_stereo_replay();
+  else close_stereo_segment(true);
+ } else {
+  flush_pending_buffers();
+  C3D_FrameSplit(GX_CMDLIST_FLUSH);
+ }
+#else
+ flush_pending_buffers();
+ C3D_FrameSplit(GX_CMDLIST_FLUSH);
+#endif
  unsigned dim=GX_BUFFER_DIM(240*8*2/16,0);
  if(R_FAILED(GX_TextureCopy(static_cast<u32 *>(depth_frame.target->frameBuf.depthBuf),dim,depth_copy,dim,bytes,BIT(3)))){
   depth_frame.usable=false;return;
@@ -1223,7 +1889,8 @@ static uint32_t read_stereo_packed(const StereoDepthFrame &f,float x,float y){
 static float read_stereo_depth(const StereoDepthFrame &f,float x,float y){
  return f.projection.distance(read_stereo_packed(f,x,y),f.scale,f.bias);
 }
-static void update_stereo_depth(float seconds){
+static u64 stereo_last_tick;
+static void apply_stereo_depth_snapshot(StereoDepthFrame &f,bool copied,bool r_seen,float rx,float ry,bool w_seen,bool s_active,bool ui,float seconds){
  const int automatic=native_setting_stereo_auto(),manual_percent=native_setting_stereo_convergence(),comfort=native_setting_stereo_comfort();
  static int last_auto=-1,last_manual=-1,last_comfort=999;
  if(automatic!=last_auto || manual_percent!=last_manual || comfort!=last_comfort){
@@ -1232,35 +1899,176 @@ static void update_stereo_depth(float seconds){
  const float manual=native_stereo_options::convergence(manual_percent);
  if(!automatic)world_convergence=manual;
  const bool dynamic_reticle=!native_setting_stereo_crosshair_hud();
- if(!stereo_active || frontend_ui || !target){invalidate_stereo_depth();return;}
- if(watch_seen){depth_frame.usable=false;aim_depth.reset();reticle_shift=0;return;}
+ if(!s_active || ui || !target){invalidate_stereo_depth();return;}
+ if(w_seen){f.usable=false;aim_depth.reset();reticle_shift=0;return;}
  // A missing world frame preserves convergence/aim history as in rt64-3ds.
- if(!reticle_seen || !dynamic_reticle)aim_depth.reset();
- if(!depth_frame.usable || depth_frame.target!=target || !depth_copied || !depth_frame.pixels){
-  reticle_shift=reticle_seen && dynamic_reticle?aim_depth.shift(world_convergence,stereo_slider):0;return;
+ if(!r_seen || !dynamic_reticle)aim_depth.reset();
+ if(!f.usable || f.target!=target || !copied || !f.pixels){
+  reticle_shift=r_seen && dynamic_reticle?aim_depth.shift(world_convergence,stereo_slider):0;return;
  }
- auto &f=depth_frame;
- if(R_FAILED(GSPGPU_InvalidateDataCache(f.pixels,f.bytes))){depth_frame.usable=false;return;}
+ if(R_FAILED(GSPGPU_InvalidateDataCache(f.pixels,f.bytes))){f.usable=false;return;}
  auto canonical=[&](float x,float y){return f.projection.canonical(read_stereo_packed(f,x,y),f.scale,f.bias);};
  if(automatic){
   float zp=native_stereo::near_depth(canonical,f.viewport[2],f.viewport[3]);
   float near=f.projection.distance_from_canonical(zp);
   world_convergence=auto_convergence.update(near,stereo_slider,seconds,f.projection.near_plane(),manual,comfort);
  }
- if(reticle_seen && dynamic_reticle){
+ if(r_seen && dynamic_reticle){
   auto read=[&](float x,float y){return read_stereo_depth(f,(x-f.viewport[0])/f.viewport[2],(y-f.viewport[1])/f.viewport[3]);};
-  aim_depth.sample(read,reticle_x,reticle_y,float(f.viewport[2]),f.slider,f.convergence,seconds);
+  aim_depth.sample(read,rx,ry,float(f.viewport[2]),f.slider,f.convergence,seconds);
  }
- reticle_shift=reticle_seen && dynamic_reticle?aim_depth.shift(world_convergence,stereo_slider):0;
- depth_frame.usable=false;
+ reticle_shift=r_seen && dynamic_reticle?aim_depth.shift(world_convergence,stereo_slider):0;
+ f.usable=false;
 }
+static void update_stereo_depth(float seconds){
+ apply_stereo_depth_snapshot(depth_frame,depth_copied,reticle_seen,reticle_x,reticle_y,watch_seen,stereo_active,frontend_ui,seconds);
+}
+static void consume_prev_stereo_depth(float seconds){
+ if(!prev_depth_snapshot.pending)return;
+ auto &s=prev_depth_snapshot;
+ apply_stereo_depth_snapshot(s.frame,s.copied,s.reticle_seen,s.reticle_x,s.reticle_y,s.watch_seen,s.stereo_active,s.frontend_ui,seconds);
+ s.pending=false;
+}
+#ifdef __3DS__
+static void deferred_split() {
+  C3Di_UpdateContext();
+  u32 *list = nullptr;
+  u32 words = 0;
+  if (!C3Di_SplitFrame(&list, &words) || !list || !words)
+    return;
+  const unsigned slot = frame_ring.current();
+  const u32 end_word = u32((list + words) - deferred_cmdbuf[slot]);
+  if (end_word > deferred_words_used)
+    deferred_words_used = end_word;
+  deferred_queue.push_cmdlist(list, words);
+}
+static void submit_eye_prelude(C3D_RenderTarget *rt, float eye_sign) {
+  C3D_FrameDrawOn(rt);
+  C3D_SetViewport(0, 0, scene_x(240), scene_edge(400));
+  C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, scene_x(240), scene_edge(400));
+  C3D_BindProgram(&program);
+  C3D_SetAttrInfo(&clip_attr_info);
+  C3D_SetBufInfo(&top_buffer);
+  C3D_CullFace(GPU_CULL_NONE);
+  C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+  C3D_DepthMap(true, -1, 0);
+  C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+  C3D_AlphaTest(false, GPU_ALWAYS, 0);
+  C3D_TexEnvBufUpdate(C3D_Both, 0);
+  C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, clip_tilt_uniform, &stereo_tilt[0]);
+  C3D_FVUnifSet(GPU_VERTEX_SHADER, clip_stereo_uniform, 0, 0, 0, 0);
+  C3D_FVUnifSet(GPU_VERTEX_SHADER, clip_eye_uniform, eye_sign, 0, 0, 0);
+  C3Di_UpdateContext();
+  u32 *slist = nullptr;
+  u32 swords = 0;
+  if (C3Di_SplitFrame(&slist, &swords) && slist && swords) {
+    GSPGPU_FlushDataCache(slist, swords * 4);
+    GX_ProcessCommandList(slist, swords * 4, 0);
+  }
+}
+static void close_deferred_recording() {
+  flush_draw();
+  if (world_palette_active)
+    native_pica_gpu_world(nullptr);
+  deferred_split();
+  flush_pending_buffers();
+  if (deferred_words_used > 0)
+    GSPGPU_FlushDataCache(deferred_cmdbuf[frame_ring.current()], deferred_words_used * 4);
+  GPUCMD_SetBuffer(nullptr, 0, 0);
+  deferred_recording = false;
+  stereo_replay_active = false;
+}
+static void begin_gpu_and_submit_deferred() {
+  gpu_wait_start = svcGetSystemTick();
+  __atomic_store_n(&gpu_phase, 1, __ATOMIC_RELEASE);
+  uint64_t native_gpu_start = native_work_profile_begin();
+  if (!C3D_FrameBegin(0))
+    sysFatalError("Native PICA: frame begin failed");
+  native_work_profile_end(NATIVE_WORK_GPU_WAIT, native_gpu_start);
+  const u64 wait_done = svcGetSystemTick();
+  frame_wait_ticks = wait_done - gpu_wait_start;
+  gpu_wait_ms = (double)frame_wait_ticks * 1000.0 / SYSCLOCK_ARM11;
+  if (gpu_wait_ms > 100.0)
+    sysLogPrintf(2, "GPU wait hitch: %.2fms frame=%u", gpu_wait_ms, frame_count);
+  __atomic_store_n(&gpu_phase, 2, __ATOMIC_RELEASE);
+  in_gpu_frame = true;
+  drain_retired_slot(frame_ring.previous());
+  float stereo_dt = stereo_last_tick ? float(wait_done - stereo_last_tick) / SYSCLOCK_ARM11 : 1.f / 60.f;
+  stereo_last_tick = wait_done;
+  consume_prev_stereo_depth(stereo_dt);
+  vram_process_uploads(false);
+  if (stereo_active && right_target)
+    C3D_RenderTargetClear(right_target, C3D_CLEAR_ALL, top_clear_color(), 0);
+  C3D_RenderTargetClear(target, C3D_CLEAR_ALL, top_clear_color(), 0);
+  if (target)
+    target->used = true;
+  if (stereo_active && right_target)
+    right_target->used = true;
+  if (!deferred_queue.empty()) {
+    submit_eye_prelude(target, 1.f);
+    for (unsigned i = 0; i < deferred_queue.count(); ++i) {
+      const auto &op = deferred_queue.at(i);
+      if (op.kind == PICA_DEFERRED_CMDLIST)
+        GX_ProcessCommandList(op.list, op.words * 4, 0);
+      else if (op.kind == PICA_DEFERRED_CLEAR)
+        C3D_RenderTargetClear(target, (C3D_ClearBits)op.clear_bits, top_clear_color(), 0);
+      else if (op.kind == PICA_DEFERRED_COPY_DEPTH) {
+        unsigned dim = GX_BUFFER_DIM(240 * 8 * 2 / 16, 0);
+        if (R_FAILED(GX_TextureCopy(static_cast<u32 *>(op.depth_src), dim,
+                                    depth_copy, dim, op.depth_bytes, BIT(3)))) {
+          depth_frame.usable = false;
+          depth_copied = false;
+        }
+      }
+    }
+    if (stereo_active && right_target) {
+      submit_eye_prelude(right_target, -1.f);
+      for (unsigned i = 0; i < deferred_queue.count(); ++i) {
+        const auto &op = deferred_queue.at(i);
+        if (op.kind == PICA_DEFERRED_CMDLIST)
+          GX_ProcessCommandList(op.list, op.words * 4, 0);
+        else if (op.kind == PICA_DEFERRED_CLEAR)
+          C3D_RenderTargetClear(right_target, (C3D_ClearBits)op.clear_bits, top_clear_color(), 0);
+      }
+    }
+  }
+  deferred_queue.clear();
+  C3D_FrameDrawOn(target);
+  if (viewport_valid && scissor_valid)
+    restore_top_view();
+  else {
+    C3D_SetViewport(0, 0, scene_x(240), scene_edge(400));
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, scene_x(240), scene_edge(400));
+  }
+  C3D_BindProgram(&program);
+  tilt_uniform = clip_tilt_uniform;
+  C3D_SetAttrInfo(&clip_attr_info);
+  C3D_SetBufInfo(&top_buffer);
+  C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, clip_tilt_uniform, &stereo_tilt[0]);
+  C3D_FVUnifSet(GPU_VERTEX_SHADER, clip_stereo_uniform, 0, 0, 0, 0);
+  C3D_FVUnifSet(GPU_VERTEX_SHADER, clip_eye_uniform, 1.f, 0, 0, 0);
+  C3D_CullFace(GPU_CULL_NONE);
+  C3D_DepthTest(sharp_depth.test, sharp_depth.compare ? (sharp_depth.inclusive ? GPU_GEQUAL : GPU_GREATER) : GPU_ALWAYS, sharp_depth.write ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
+  C3D_DepthMap(true, sharp_depth_scale, sharp_depth_bias);
+  C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, last_blend ? GPU_SRC_ALPHA : GPU_ONE, last_blend ? GPU_ONE_MINUS_SRC_ALPHA : GPU_ZERO, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+  C3D_AlphaTest(false, GPU_ALWAYS, 0);
+  invalidate_render_state_caches();
+}
+static void exit_deferred_to_sync() {
+  if (!deferred_recording)
+    return;
+  close_deferred_recording();
+  begin_gpu_and_submit_deferred();
+}
+#endif
 
 static void init() {
 
   top_output_flags=native_display_prepare();
 #ifdef __3DS__
+  static const bool deferred_env = getenv("EOG_DISABLE_DEFERRED_SUBMIT") == nullptr;
   u32 free_linear = linearSpaceFree();
-  size_t cmd_size = 0x200000;
+  size_t cmd_size = (deferred_env && free_linear >= 0x800000) ? 0x100000 : 0x200000;
   if(free_linear < 0x800000) {
     cmd_size = free_linear > 0x400000 ? 0x180000 : 0x100000;
   }
@@ -1270,9 +2078,13 @@ static void init() {
   while(cmd_size >= 0x80000 && !C3D_Init(cmd_size)) cmd_size -= 0x40000;
   if(cmd_size < 0x80000)sysFatalError("Native PICA: initialization failed");
   sysLogPrintf(2,"PICA command buffer: %u KB (limit %u words)",(unsigned)(cmd_size/1024),(unsigned)(cmd_size/4));
-  if(!configure_top_samples(native_setting_aa()?2:1)) {
-    if(!native_setting_aa() || !configure_top_samples(1))sysFatalError("Native PICA: render target allocation failed");
-    native_setting_set_aa(0);sysLogPrintf(2,"AA disabled: insufficient framebuffer memory");
+  const bool startup_aa=native_setting_aa()!=0;
+  if(!configure_top_samples(startup_aa?2:1,native_setting_fast_color()!=0)) {
+    if(!startup_aa || !configure_top_samples(1,native_setting_fast_color()!=0)) {
+      if(!native_setting_fast_color() || !configure_top_samples(1,false))sysFatalError("Native PICA: render target allocation failed");
+      native_setting_set_fast_color(0);
+    }
+    native_setting_set_aa(top_sample_scale==2);sysLogPrintf(2,"AA disabled: insufficient framebuffer memory");
   }
   watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
   if(!watch_target)sysFatalError("Native PICA: watch output allocation failed");
@@ -1289,35 +2101,78 @@ static void init() {
   clip_tilt_uniform=tilt_uniform;
   clip_stereo_uniform=shaderInstanceGetUniformLocation(program.vertexShader,"stereo");
   if(clip_stereo_uniform<0)sysFatalError("Native PICA: stereo uniform missing");
+  clip_eye_uniform=shaderInstanceGetUniformLocation(program.vertexShader,"eye");
   world_shader=DVLB_ParseFile((u32 *)native_world_shbin,native_world_shbin_size);
   if(!world_shader)sysFatalError("Native PICA: invalid world shader");
   shaderProgramInit(&world_program);shaderProgramSetVsh(&world_program,&world_shader->DVLE[0]);
   world_tilt_uniform=shaderInstanceGetUniformLocation(world_program.vertexShader,"tilt");
   world_stereo_uniform=shaderInstanceGetUniformLocation(world_program.vertexShader,"stereo");
   if(world_stereo_uniform<0)sysFatalError("Native PICA: world stereo uniform missing");
+  world_eye_uniform=shaderInstanceGetUniformLocation(world_program.vertexShader,"eye");
+  if(clip_eye_uniform<0 || world_eye_uniform<0)sysFatalError("Native PICA: eye uniform missing");
   world_matrix_uniform=shaderInstanceGetUniformLocation(world_program.vertexShader,"world");
   if(world_tilt_uniform<0 || world_matrix_uniform<0 || world_matrix_uniform+WORLD_PALETTE_SIZE*4>96)
     sysFatalError("Native PICA: world uniforms missing/overflow");
-  if (!C3D_TexInit(&scalar_ramp, 256, 256, GPU_RGBA8))
+  world_lit_shader=DVLB_ParseFile((u32 *)native_world_lit_shbin,native_world_lit_shbin_size);
+  if(!world_lit_shader)sysFatalError("Native PICA: invalid world lit shader");
+  shaderProgramInit(&world_lit_program);shaderProgramSetVsh(&world_lit_program,&world_lit_shader->DVLE[0]);
+  world_lit_tilt_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"tilt");
+  world_lit_stereo_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"stereo");
+  world_lit_eye_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"eye");
+  world_lit_matrix_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"world");
+  world_lit_color_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"light_col");
+  world_lit_ambient_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"ambient_col");
+  if(world_lit_tilt_uniform<0 || world_lit_stereo_uniform<0 || world_lit_eye_uniform<0 ||
+     world_lit_matrix_uniform<0 || world_lit_color_uniform<0 || world_lit_ambient_uniform<0 ||
+     world_lit_matrix_uniform+WORLD_LIT_PALETTE_SIZE*5>96)
+    sysFatalError("Native PICA: world lit uniforms missing/overflow");
+  if (!C3D_TexInit(&scalar_ramp, 256, 256, GPU_LA8))
     sysFatalError("Native PICA: scalar ramp allocation");
   auto *ramp = static_cast<unsigned char *>(scalar_ramp.data);
   for (unsigned y = 0; y < 256; ++y)
     for (unsigned x = 0; x < 256; ++x) {
-      unsigned off = (((y / 8) * 32 + x / 8) * 64 + morton(x & 7, y & 7)) * 4;
+      unsigned off = (((y / 8) * 32 + x / 8) * 64 + morton(x & 7, y & 7)) * 2;
       ramp[off] = y;
-      ramp[off + 1] = ramp[off + 2] = ramp[off + 3] = x;
+      ramp[off + 1] = x;
     }
   C3D_TexSetWrap(&scalar_ramp, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
   C3D_TexSetFilter(&scalar_ramp, GPU_LINEAR, GPU_LINEAR);
   C3D_TexFlush(&scalar_ramp);
   init_noise_samples();
-  vertices = static_cast<Vertex *>(linearAlloc(MAX_VERTICES * sizeof(Vertex)));
-  if (!vertices)
+  vertices_buf[0] = static_cast<Vertex *>(linearAlloc(MAX_VERTICES * sizeof(Vertex)));
+  if (!vertices_buf[0])
     sysFatalError("Native PICA: vertex allocation failed");
-  world_indices=static_cast<uint16_t *>(linearAlloc(MAX_VERTICES*sizeof(uint16_t)));
+  world_vertices_buf[0] = static_cast<WorldVertex *>(linearAlloc(MAX_VERTICES * sizeof(WorldVertex)));
+  world_indices_buf[0]=static_cast<uint16_t *>(linearAlloc(MAX_VERTICES*sizeof(uint16_t)));
+  vertices = vertices_buf[0];
+  world_vertices = world_vertices_buf[0];
+  world_indices = world_indices_buf[0];
   watch_vertices=static_cast<Vertex *>(linearAlloc(MAX_VERTICES*sizeof(Vertex)));
   if(!watch_vertices)sysFatalError("Native PICA: watch vertex allocation failed");
   BufInfo_Init(&watch_buffer);BufInfo_Add(&watch_buffer,watch_vertices,sizeof(Vertex),5,0x43210);
+#ifdef __3DS__
+  if (deferred_env && world_vertices_buf[0] && world_indices_buf[0] && linearSpaceFree() >= 0x500000) {
+    const size_t dbuf_bytes = linearSpaceFree() >= 0x1400000 ? 0x100000 : 0x80000;
+    vertices_buf[1] = static_cast<Vertex *>(linearAlloc(MAX_VERTICES * sizeof(Vertex)));
+    world_vertices_buf[1] = static_cast<WorldVertex *>(linearAlloc(MAX_VERTICES * sizeof(WorldVertex)));
+    world_indices_buf[1] = static_cast<uint16_t *>(linearAlloc(MAX_VERTICES * sizeof(uint16_t)));
+    deferred_cmdbuf[0] = static_cast<u32 *>(linearAlloc(dbuf_bytes));
+    deferred_cmdbuf[1] = static_cast<u32 *>(linearAlloc(dbuf_bytes));
+    if (vertices_buf[1] && world_vertices_buf[1] && world_indices_buf[1] && deferred_cmdbuf[0] && deferred_cmdbuf[1]) {
+      deferred_cmdbuf_words = dbuf_bytes / 4;
+      deferred_supported = true;
+    } else {
+      if (vertices_buf[1]) { linearFree(vertices_buf[1]); vertices_buf[1] = nullptr; }
+      if (world_vertices_buf[1]) { linearFree(world_vertices_buf[1]); world_vertices_buf[1] = nullptr; }
+      if (world_indices_buf[1]) { linearFree(world_indices_buf[1]); world_indices_buf[1] = nullptr; }
+      if (deferred_cmdbuf[0]) { linearFree(deferred_cmdbuf[0]); deferred_cmdbuf[0] = nullptr; }
+      if (deferred_cmdbuf[1]) { linearFree(deferred_cmdbuf[1]); deferred_cmdbuf[1] = nullptr; }
+    }
+  }
+  sysLogPrintf(2, "Deferred double-buffered submit: %s (cmdbuf=%uKB x2)",
+               deferred_supported ? "enabled" : "disabled",
+               (unsigned)(deferred_cmdbuf_words * 4 / 1024));
+#endif
 }
 static void resize() {}
 static void start() {
@@ -1328,31 +2183,147 @@ static void start() {
   if(measure_frame && native_platform_log_batch_begin)native_platform_log_batch_begin();
   // Reallocate only at frame boundaries, before C3D_FrameBegin. Watch/menu
   // changes are atomically sampled once here, never during an active draw.
-  int requested_samples=native_setting_aa()?2:1;
-  if(requested_samples!=top_sample_scale || bool(native_setting_sharpness() || native_setting_vignette() || native_setting_bloom() || native_setting_grain() || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active)!=sharp_enabled)discard_stereo_snapshot();
-  update_sharp_targets(requested_samples,native_setting_sharpness());
-  requested_samples=native_setting_aa()?2:1;
-  if(!sharp_enabled && requested_samples!=top_sample_scale && !configure_top_samples(requested_samples)) {
+  const bool prev_sharp=sharp_enabled;
+  const int prev_samples=top_sample_scale;
+  const bool prev_fast_color=top_fast_color;
+  const bool prev_wide=top_wide_mode;
+#ifdef __3DS__
+  const bool slider_on=(osGet3DSliderState()*native_setting_stereo_strength()/100.f)>0.f;
+#else
+  const bool slider_on=false;
+#endif
+  const bool want_wide=native_setting_wide_mode()!=0 && !slider_on;
+  int requested_samples=!want_wide && native_setting_aa()?2:1;
+  bool requested_fast_color=native_setting_fast_color()!=0;
+  const bool want_sharp=bool(native_setting_sharpness() || native_setting_vignette() || native_setting_bloom() || native_setting_grain() || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active);
+  if(want_wide!=top_wide_mode || requested_samples!=top_sample_scale || requested_fast_color!=top_fast_color || want_sharp!=sharp_enabled)discard_stereo_snapshot();
+  update_sharp_targets(requested_samples,native_setting_sharpness(),requested_fast_color,want_wide);
+  requested_samples=!want_wide && native_setting_aa()?2:1;
+  requested_fast_color=native_setting_fast_color()!=0;
+  if(!sharp_enabled && (want_wide!=top_wide_mode || requested_samples!=top_sample_scale || requested_fast_color!=top_fast_color) && !configure_top_samples(requested_samples,requested_fast_color,want_wide)) {
     native_setting_set_aa(top_sample_scale==2);
-    sysLogPrintf(2,"AA change cancelled: insufficient framebuffer memory; old output retained");
+    native_setting_set_fast_color(top_fast_color?1:0);
+    if(!top_wide_mode && want_wide)native_setting_set_wide_mode(0);
+    sysLogPrintf(2,"Display target change cancelled: insufficient framebuffer memory; old output retained");
+  }
+  const bool targets_reconfigured=(sharp_enabled!=prev_sharp) || (top_sample_scale!=prev_samples) || (top_fast_color!=prev_fast_color) || (top_wide_mode!=prev_wide);
+  invalidate_render_state_caches();tev_configs=tev_reuses=0;
+  flushed_vertices=flushed_world_vertices=flushed_indices=0;stereo_replay_count=0;stereo_replay_active=false;
+  deferred_recording=false;deferred_used_this_frame=false;in_gpu_frame=false;
+  frame_wait_ticks=0;deferred_words_used=0;deferred_queue.clear();
+  material_hits=material_builds=gpu_draws=merged_draws=0;pending_draw.clear();retained_streamed_parts=0;
+  vertices=vertices_buf[frame_ring.current()];
+  world_vertices=world_vertices_buf[frame_ring.current()];
+  world_indices=world_indices_buf[frame_ring.current()];
+#ifdef __3DS__
+  const bool use_deferred=deferred_supported && frame_count>0 && !targets_reconfigured &&
+      clip_eye_uniform==world_eye_uniform && clip_tilt_uniform==world_tilt_uniform &&
+      clip_stereo_uniform==world_stereo_uniform &&
+      clip_eye_uniform==world_lit_eye_uniform && clip_tilt_uniform==world_lit_tilt_uniform &&
+      clip_stereo_uniform==world_lit_stereo_uniform;
+#else
+  (void)targets_reconfigured;
+  const bool use_deferred=false;
+#endif
+  if(use_deferred) {
+#ifdef __3DS__
+    deferred_recording=true;deferred_used_this_frame=true;
+    cpu_frame_start=svcGetSystemTick();
+    gpu_wait_ms=0.0;
+    stereo_slider=osGet3DSliderState()*native_setting_stereo_strength()/100.f;stereo_active=stereo_slider>0.f;
+    prev_depth_snapshot={depth_frame,depth_copied,reticle_seen,watch_seen,last_frame_stereo_active,last_frame_frontend_ui,reticle_x,reticle_y,true};
+    if(stereo_active && !frontend_ui && (native_setting_stereo_auto() || !native_setting_stereo_crosshair_hud()) && !depth_copy && !depth_copy_failed){
+      depth_copy=static_cast<uint32_t *>(linearAlloc(DEPTH_COPY_CAPACITY));
+      depth_copy_failed=depth_copy==nullptr;
+      if(depth_copy_failed)sysLogPrintf(2,"Adaptive stereo disabled: no depth snapshot memory");
+    }
+    depth_frame={};depth_copied=false;reticle_seen=reticle_scope=sky_scope=false;stereo_projection={};
+    mesh_cache.begin_frame(2);mesh_camera_lod_draws=mesh_camera_lod_hits=0;proven_input_draws=scanned_input_draws=0;
+    retained_meshes.begin_frame(2);retained_token=0;pending_elements=nullptr;
+    draw_ticks=upload_ticks=planning_ticks=0;
+    ui_rect_scope=false;
+    in_frame=true;
+    static_attributes.begin_frame();
+    memset(converted_slots,0,sizeof converted_slots);converted_reused=converted_built=0;
+    world_index_count=0;pending_indexed=false;indexed_draws=indexed_saved=cpu_array_draws=0;cpu_world_hint=false;
+    vertex_count=world_vertex_count=0;viewmodel_scope=false;watch_scope=watch_tabs=watch_body=watch_seen=watch_rect_active=false;watch_canvas_scale=1.f;watch_canvas_offset=0;
+    bright_vertices=clip_vertices=draw_calls=near_vertices=far_vertices=behind_vertices=0;
+    GPUCMD_SetBuffer(deferred_cmdbuf[frame_ring.current()],deferred_cmdbuf_words,0);
+    C3D_SetFrameBuf(&target->frameBuf);
+    C3D_SetViewport(0,0,scene_x(240),scene_edge(400));
+    C3D_SetScissor(GPU_SCISSOR_NORMAL,0,0,scene_x(240),scene_edge(400));
+    gpu_world=world_palette_active=world_lit_active=false;world_palette_count=world_palette_row=0;
+    world_palette_switches=world_palette_continued=world_palette_rollovers=0;
+    gpu_world_draws=gpu_world_lit_draws=0;tilt_uniform=clip_tilt_uniform;
+    C3D_BindProgram(&program);
+    C3D_Mtx tilt;
+    Mtx_OrthoTilt(&tilt,-1,1,-1,1,0,1,true);
+    stereo_tilt[0]=tilt;
+    const float disparity=native_stereo_options::hud_pixels(native_setting_stereo_hud_depth())*stereo_slider/400.f;
+    Mtx_OrthoTilt(&stereo_tilt[1],-1-disparity,1-disparity,-1,1,0,1,true);
+    Mtx_OrthoTilt(&stereo_tilt[2],-1+disparity,1+disparity,-1,1,0,1,true);
+    const float slider=stereo_slider;
+    native_weapon_stereo(stereo_tilt[3],tilt,slider,false);
+    native_weapon_stereo(stereo_tilt[4],tilt,slider,true);
+    publish_portal_eyes(slider);
+    native_world_stereo(stereo_tilt[5],tilt,slider,false);
+    native_world_stereo(stereo_tilt[6],tilt,slider,true);
+    native_depth_stereo(stereo_tilt[7],tilt,1.f,false,-reticle_shift*200.f);
+    native_depth_stereo(stereo_tilt[8],tilt,1.f,true,-reticle_shift*200.f);
+    if(native_setting_stereo_crosshair_hud()){stereo_tilt[7]=stereo_tilt[1];stereo_tilt[8]=stereo_tilt[2];}
+    native_sky_stereo(stereo_tilt[9],tilt,slider,false);
+    native_sky_stereo(stereo_tilt[10],tilt,slider,true);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,tilt_uniform,&tilt);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_stereo_uniform,0,0,0,0);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_eye_uniform,1.f,0,0,0);
+    AttrInfo_Init(&clip_attr_info);
+    AttrInfo_AddLoader(&clip_attr_info,0,GPU_FLOAT,4);
+    AttrInfo_AddLoader(&clip_attr_info,1,GPU_UNSIGNED_BYTE,4);
+    AttrInfo_AddLoader(&clip_attr_info,2,GPU_FLOAT,2);
+    AttrInfo_AddLoader(&clip_attr_info,3,GPU_FLOAT,2);
+    AttrInfo_AddLoader(&clip_attr_info,4,GPU_SHORT,2);
+    AttrInfo_Init(&world_attr_info);
+    AttrInfo_AddLoader(&world_attr_info,0,GPU_SHORT,4);
+    AttrInfo_AddLoader(&world_attr_info,1,GPU_UNSIGNED_BYTE,4);
+    AttrInfo_AddLoader(&world_attr_info,2,GPU_FLOAT,2);
+    AttrInfo_AddLoader(&world_attr_info,3,GPU_FLOAT,2);
+    AttrInfo_AddLoader(&world_attr_info,4,GPU_SHORT,2);
+    C3D_SetAttrInfo(&clip_attr_info);
+    BufInfo_Init(&world_buffer);
+    if(world_vertices)BufInfo_Add(&world_buffer,world_vertices,sizeof(WorldVertex),5,0x43210);
+    C3D_BufInfo *b=C3D_GetBufInfo();
+    BufInfo_Init(b);
+    BufInfo_Add(b,vertices,sizeof(Vertex),5,0x43210);top_buffer=*b;
+    clip_cull=0;
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
+    C3D_DepthMap(true,-1,0);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_AlphaTest(false,GPU_ALWAYS,0);
+    C3D_TexEnvBufUpdate(C3D_Both,0);
+    C3Di_UpdateContext();
+    GPUCMD_SetBuffer(deferred_cmdbuf[frame_ring.current()],deferred_cmdbuf_words,0);
+    stereo_replay_active=stereo_active;
+    return;
+#endif
   }
   gpu_wait_start=svcGetSystemTick();
-  tev_valid=false;tev_configs=tev_reuses=0;
-  material_hits=material_builds=gpu_draws=merged_draws=0;pending_draw.clear();retained_streamed_parts=0;
   __atomic_store_n(&gpu_phase,1,__ATOMIC_RELEASE);
   uint64_t native_gpu_start=native_work_profile_begin();
   if (!C3D_FrameBegin(0))
     sysFatalError("Native PICA: frame begin failed");
   native_work_profile_end(NATIVE_WORK_GPU_WAIT,native_gpu_start);
+  in_gpu_frame=true;
   // Charge depth sampling to CPU render time, not the preceding GPU wait.
   cpu_frame_start=svcGetSystemTick();
-  gpu_wait_ms=(double)(cpu_frame_start-gpu_wait_start)*1000.0/SYSCLOCK_ARM11;
+  frame_wait_ticks=cpu_frame_start-gpu_wait_start;
+  gpu_wait_ms=(double)frame_wait_ticks*1000.0/SYSCLOCK_ARM11;
   stereo_slider=osGet3DSliderState()*native_setting_stereo_strength()/100.f;stereo_active=stereo_slider>0.f;
-  static u64 stereo_last_tick;
   u64 stereo_now=svcGetSystemTick();
   float stereo_dt=stereo_last_tick?float(stereo_now-stereo_last_tick)/SYSCLOCK_ARM11:1.f/60.f;
   stereo_last_tick=stereo_now;
-  update_stereo_depth(stereo_dt);
+  if(prev_depth_snapshot.pending)consume_prev_stereo_depth(stereo_dt);
+  else update_stereo_depth(stereo_dt);
   if(stereo_active && !frontend_ui && (native_setting_stereo_auto() || !native_setting_stereo_crosshair_hud()) && !depth_copy && !depth_copy_failed){
    depth_copy=static_cast<uint32_t *>(linearAlloc(DEPTH_COPY_CAPACITY));
    depth_copy_failed=depth_copy==nullptr;
@@ -1360,31 +2331,31 @@ static void start() {
   }
   depth_frame={};depth_copied=false;reticle_seen=reticle_scope=sky_scope=false;stereo_projection={};
 
-  mesh_cache.begin_frame();mesh_camera_lod_draws=mesh_camera_lod_hits=0;proven_input_draws=scanned_input_draws=0;
-  retained_meshes.begin_frame();retained_token=0;pending_elements=nullptr;
+  mesh_cache.begin_frame(1);mesh_camera_lod_draws=mesh_camera_lod_hits=0;proven_input_draws=scanned_input_draws=0;
+  retained_meshes.begin_frame(1);retained_token=0;pending_elements=nullptr;
   draw_ticks=upload_ticks=planning_ticks=0;
   if(gpu_wait_ms>100.0)sysLogPrintf(2,"GPU wait hitch: %.2fms frame=%u",gpu_wait_ms,frame_count);
   __atomic_store_n(&gpu_phase,2,__ATOMIC_RELEASE);
   // Blocking FrameBegin(0) still waits for prior GPU commands before reuse.
   // The original VI scheduler paces frames; do not add FrameSync/vblank here.
-  for (auto &t : retired)
-    C3D_TexDelete(&t);
-  retired.clear();
+  drain_all_retired();
+  vram_process_uploads(true);
   stereo_slider=osGet3DSliderState()*native_setting_stereo_strength()/100.f;stereo_active=stereo_slider>0.f;
   ui_rect_scope=false;
-  if(stereo_active)C3D_RenderTargetClear(right_target,C3D_CLEAR_ALL,0x000000ff,0);
-  C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000ff, 0);
+  if(stereo_active && right_target)C3D_RenderTargetClear(right_target,C3D_CLEAR_ALL,top_clear_color(),0);
+  C3D_RenderTargetClear(target, C3D_CLEAR_ALL, top_clear_color(), 0);
   in_frame = true;
   static_attributes.begin_frame();
   memset(converted_slots,0,sizeof converted_slots);converted_reused=converted_built=0;
   world_index_count=0;pending_indexed=false;indexed_draws=indexed_saved=cpu_array_draws=0;cpu_world_hint=false;
-  vertex_count = 0;viewmodel_scope=false;watch_scope=watch_tabs=watch_body=watch_seen=watch_rect_active=false;watch_canvas_scale=1.f;watch_canvas_offset=0;
+  vertex_count = world_vertex_count = 0;viewmodel_scope=false;watch_scope=watch_tabs=watch_body=watch_seen=watch_rect_active=false;watch_canvas_scale=1.f;watch_canvas_offset=0;
   bright_vertices=clip_vertices=draw_calls=near_vertices=far_vertices=behind_vertices=0;
   C3D_FrameDrawOn(target);
-  C3D_SetViewport(0,0,240*top_sample_scale,400);
-  gpu_world=world_palette_active=false;world_palette_count=world_palette_row=0;
+  C3D_SetViewport(0,0,scene_x(240),scene_edge(400));
+  C3D_SetScissor(GPU_SCISSOR_NORMAL,0,0,scene_x(240),scene_edge(400));
+  gpu_world=world_palette_active=world_lit_active=false;world_palette_count=world_palette_row=0;
   world_palette_switches=world_palette_continued=world_palette_rollovers=0;
-  gpu_world_draws=0;tilt_uniform=clip_tilt_uniform;
+  gpu_world_draws=gpu_world_lit_draws=0;tilt_uniform=clip_tilt_uniform;
   C3D_BindProgram(&program);
   C3D_Mtx tilt;
   Mtx_OrthoTilt(&tilt, -1, 1, -1, 1, 0, 1, true);
@@ -1395,6 +2366,7 @@ static void start() {
   const float slider=stereo_slider;
   native_weapon_stereo(stereo_tilt[3],tilt,slider,false);
   native_weapon_stereo(stereo_tilt[4],tilt,slider,true);
+  publish_portal_eyes(slider);
   native_world_stereo(stereo_tilt[5],tilt,slider,false);
   native_world_stereo(stereo_tilt[6],tilt,slider,true);
   native_depth_stereo(stereo_tilt[7],tilt,1.f,false,-reticle_shift*200.f);
@@ -1405,29 +2377,68 @@ static void start() {
   C3D_FVUnifMtx4x4(
       GPU_VERTEX_SHADER,
       tilt_uniform, &tilt);
-  C3D_AttrInfo *a = C3D_GetAttrInfo();
-  AttrInfo_Init(a);
-  AttrInfo_AddLoader(a, 0, GPU_FLOAT, 4);
-  AttrInfo_AddLoader(a, 1, GPU_FLOAT, 4);
-  AttrInfo_AddLoader(a, 2, GPU_FLOAT, 2);
-  AttrInfo_AddLoader(a, 3, GPU_FLOAT, 2);
-  AttrInfo_AddLoader(a, 4, GPU_FLOAT, 2);
+  C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_stereo_uniform,0,0,0,0);
+  C3D_FVUnifSet(GPU_VERTEX_SHADER,clip_eye_uniform,1.f,0,0,0);
+  AttrInfo_Init(&clip_attr_info);
+  AttrInfo_AddLoader(&clip_attr_info, 0, GPU_FLOAT, 4);
+  AttrInfo_AddLoader(&clip_attr_info, 1, GPU_UNSIGNED_BYTE, 4);
+  AttrInfo_AddLoader(&clip_attr_info, 2, GPU_FLOAT, 2);
+  AttrInfo_AddLoader(&clip_attr_info, 3, GPU_FLOAT, 2);
+  AttrInfo_AddLoader(&clip_attr_info, 4, GPU_SHORT, 2);
+  AttrInfo_Init(&world_attr_info);
+  AttrInfo_AddLoader(&world_attr_info, 0, GPU_SHORT, 4);
+  AttrInfo_AddLoader(&world_attr_info, 1, GPU_UNSIGNED_BYTE, 4);
+  AttrInfo_AddLoader(&world_attr_info, 2, GPU_FLOAT, 2);
+  AttrInfo_AddLoader(&world_attr_info, 3, GPU_FLOAT, 2);
+  AttrInfo_AddLoader(&world_attr_info, 4, GPU_SHORT, 2);
+  C3D_SetAttrInfo(&clip_attr_info);
+  BufInfo_Init(&world_buffer);
+  if(world_vertices)BufInfo_Add(&world_buffer, world_vertices, sizeof(WorldVertex), 5, 0x43210);
   C3D_BufInfo *b = C3D_GetBufInfo();
   BufInfo_Init(b);
   BufInfo_Add(b, vertices, sizeof(Vertex), 5, 0x43210);top_buffer=*b;
+  clip_cull=0;
   C3D_CullFace(GPU_CULL_NONE);
+  C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
   C3D_DepthMap(true, -1, 0);
+  C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ONE_MINUS_SRC_ALPHA);
+  C3D_AlphaTest(false,GPU_ALWAYS,0);
   C3D_TexEnvBufUpdate(C3D_Both, 0);
+#ifdef __3DS__
+  static const bool replay_enabled=getenv("EOG_DISABLE_STEREO_REPLAY")==nullptr;
+  if(stereo_active && replay_enabled && clip_eye_uniform==world_eye_uniform &&
+     clip_tilt_uniform==world_tilt_uniform && clip_stereo_uniform==world_stereo_uniform &&
+     clip_eye_uniform==world_lit_eye_uniform && clip_tilt_uniform==world_lit_tilt_uniform &&
+     clip_stereo_uniform==world_lit_stereo_uniform) {
+    stereo_replay_active=true;
+    close_stereo_segment(false);
+  }
+#endif
 }
 static void end() {
+  last_frame_stereo_active=stereo_active;
+  last_frame_frontend_ui=frontend_ui;
   flush_draw();
+  clip_cull=0;
+  C3D_CullFace(GPU_CULL_NONE);
   queue_stereo_depth();
+#ifdef __3DS__
+  if(deferred_recording) {
+    close_deferred_recording();
+    begin_gpu_and_submit_deferred();
+  } else {
+    finish_stereo_replay();
+  }
+#else
+  finish_stereo_replay();
+#endif
   sharp_present();
-  const u64 frame_cpu_ticks=svcGetSystemTick()-cpu_frame_start;
+  const u64 elapsed=svcGetSystemTick()-cpu_frame_start;
+  const u64 frame_cpu_ticks=elapsed>frame_wait_ticks?elapsed-frame_wait_ticks:0;
   static u64 window_cpu_ticks,window_wait_ticks,window_peak_ticks;
   static unsigned window_samples;
   if(!measure_frame) {
-    window_cpu_ticks+=frame_cpu_ticks;window_wait_ticks+=cpu_frame_start-gpu_wait_start;
+    window_cpu_ticks+=frame_cpu_ticks;window_wait_ticks+=frame_wait_ticks;
     window_peak_ticks=std::max(window_peak_ticks,frame_cpu_ticks);window_samples++;
   }else if(window_samples) {
     const double ms=1000.0/SYSCLOCK_ARM11;
@@ -1443,13 +2454,18 @@ static void end() {
                  last_viewport[0],last_viewport[1],last_viewport[2],last_viewport[3],
                  last_scissor[0],last_scissor[1],last_scissor[2],last_scissor[3],last_depth,last_blend);
   if(frame_count%120==0 && stereo_active)sysLogPrintf(2,"Stereo depth: convergence=%.1f reticle=%.2fpx scene=%u",double(world_convergence),double(reticle_shift*200.f),depth_frame.triangles);
-  if(frame_count%120==0)sysLogPrintf(2,"Render cost: cpuWall=%.2fms wait=%.2fms previousGPU=%.2fms cmd=%.1f%% TEVconfig=%u reuse=%u",
-    (double)frame_cpu_ticks*1000.0/SYSCLOCK_ARM11,gpu_wait_ms,
-    (double)C3D_GetDrawingTime(),(double)C3D_GetCmdBufUsage()*100.0,tev_configs,tev_reuses);
+  if(frame_count%120==0) {
+    const double cmd_pct=deferred_used_this_frame && deferred_cmdbuf_words
+        ? double(deferred_words_used)*100.0/deferred_cmdbuf_words
+        : double(C3D_GetCmdBufUsage())*100.0;
+    sysLogPrintf(2,"Render cost: cpuWall=%.2fms wait=%.2fms previousGPU=%.2fms cmd=%.1f%% deferred=%u TEVconfig=%u reuse=%u",
+      (double)frame_cpu_ticks*1000.0/SYSCLOCK_ARM11,gpu_wait_ms,
+      (double)C3D_GetDrawingTime(),cmd_pct,deferred_used_this_frame?1u:0u,tev_configs,tev_reuses);
+  }
   if(frame_count%120==0) {
     sysLogPrintf(2,"GPU indexed models: draws=%u vertexCopiesAvoided=%u indices=%u",indexed_draws,indexed_saved,(unsigned)world_index_count);
     sysLogPrintf(2,"CPU room arrays: draws=%u (indexed CPU draws disabled)",cpu_array_draws);
-    sysLogPrintf(2,"GPU world backend: draws=%u",gpu_world_draws);
+    sysLogPrintf(2,"GPU world backend: draws=%u lit=%u worldVerts=%u",gpu_world_draws,gpu_world_lit_draws,(unsigned)world_vertex_count);
     sysLogPrintf(2,"GPU matrix palette: switches=%u pendingPreserved=%u rollovers=%u",world_palette_switches,world_palette_continued,world_palette_rollovers);
     sysLogPrintf(2,"Retained GPU meshes: hits=%u misses=%u reusedVertices=%u builtVertices=%u busy=%u bytes=%u",retained_meshes.hits,retained_meshes.misses,retained_meshes.reused,retained_meshes.built,retained_meshes.busy,(unsigned)retained_meshes.bytes());
     sysLogPrintf(2,"Input planning: provenDraws=%u scannedDraws=%u",proven_input_draws,scanned_input_draws);
@@ -1464,23 +2480,25 @@ static void end() {
     sysLogPrintf(2,"Clip census: near=%u far=%u behind=%u",near_vertices,far_vertices,behind_vertices);
     sysLogPrintf(2,"Material cache: hits=%u builds=%u; GPU submissions=%u merged=%u",material_hits,material_builds,gpu_draws,merged_draws);
     sysLogPrintf(2,"Retained frame stream: parts=%u",retained_streamed_parts);
-    sysLogPrintf(2,"Postprocess: filter=%d vignette=%d bloom=%d grain=%d enabled=%d draws=%u",sharp_strength,post_vignette,post_bloom,post_grain,sharp_enabled,sharp_enabled?((sharp_strength?3u:1u)+(post_bloom?4u:0u)+(post_vignette && native_vignette_active(post_vignette_mode,native_setting_render_state())?1u:0u)+(post_grain?2u:0u))*(stereo_active?2u:1u):0u);
+    sysLogPrintf(2,"Postprocess: filter=%d vignette=%d bloom=%d grain=%d enabled=%d draws=%u",sharp_strength,post_vignette,post_bloom,post_grain,sharp_enabled,sharp_draw_count());
+#ifdef __3DS__
+    sysLogPrintf(2,"VRAM texture cache: live=%u bytes=%uKB free=%uKB promotions=%u evictions=%u",vram_stats.live_count,vram_stats.live_bytes/1024,(unsigned)(vramSpaceFree()/1024),vram_stats.promotions,vram_stats.evictions);
+#endif
     sysLogPrintf(2,"AA: %s (3DS 2x downsample; N64 coverage filter not emulated)",top_sample_scale==2?"enabled":"disabled");
     sysLogPrintf(2,"Render breakdown: backend=%.2fms planning=%.2fms upload=%.2fms (sampled 1/120 frames)",
                  draw_ticks*ms,planning_ticks*ms,upload_ticks*ms);
   }
-  mesh_cache.flush();
-  if(!retained_stream_enabled())retained_meshes.flush();
-  GSPGPU_FlushDataCache(vertices, vertex_count * sizeof(Vertex));
-  if(world_index_count)GSPGPU_FlushDataCache(world_indices,world_index_count*sizeof(uint16_t));
+  flush_pending_buffers();
   if(watch_seen)GSPGPU_FlushDataCache(watch_vertices,vertex_count*sizeof(Vertex));
   if(!watch_seen && watch_attached)watch_end_output();
   uint64_t native_submit_start=native_work_profile_begin();
-  C3D_FrameEnd(0);
+  C3D_FrameEnd(GX_CMDLIST_FLUSH);
   native_work_profile_end(NATIVE_WORK_SUBMIT,native_submit_start);
   if(measure_frame && native_platform_log_batch_end)native_platform_log_batch_end();
   __atomic_store_n(&gpu_phase,0,__ATOMIC_RELEASE);
+  in_gpu_frame = false;
   in_frame = false;
+  if(deferred_supported)frame_ring.advance();
   __atomic_add_fetch(&frame_count,1u,__ATOMIC_RELEASE);
 }
 static void finish() {}
@@ -1498,11 +2516,30 @@ static bool bind_fb(int id, float) {
 static void clear_fb(bool color, bool depth) {
   flush_draw();
   if(depth && !depth_copied)depth_frame.usable=false;
-  if(stereo_active)C3D_RenderTargetClear(right_target,(C3D_ClearBits)((color?C3D_CLEAR_COLOR:0)|(depth?C3D_CLEAR_DEPTH:0)),0x000000ff,0);
-  C3D_RenderTargetClear(target,
-                        (C3D_ClearBits)((color ? C3D_CLEAR_COLOR : 0) |
-                                        (depth ? C3D_CLEAR_DEPTH : 0)),
-                        0x000000ff, 0);
+  const C3D_ClearBits bits=(C3D_ClearBits)((color?C3D_CLEAR_COLOR:0)|(depth?C3D_CLEAR_DEPTH:0));
+#ifdef __3DS__
+  if(deferred_recording) {
+    if(world_palette_active || !deferred_queue.can_push(2)) {
+      exit_deferred_to_sync();
+    } else {
+      deferred_split();
+      deferred_queue.push_clear(bits);
+      return;
+    }
+  }
+  if(stereo_replay_active) {
+    if(world_palette_active || stereo_replay_count+2>=MAX_STEREO_REPLAY_OPS) {
+      finish_stereo_replay();
+    } else {
+      close_stereo_segment(true);
+      stereo_replay_ops[stereo_replay_count++]={nullptr,0,bits};
+      C3D_RenderTargetClear(target,bits,top_clear_color(),0);
+      return;
+    }
+  }
+#endif
+  if(stereo_active && right_target)C3D_RenderTargetClear(right_target,bits,top_clear_color(),0);
+  C3D_RenderTargetClear(target,bits,top_clear_color(),0);
 }
 static void copy_fb(int, int, int, int, bool, bool) {
   unsupported("framebuffer copy");
@@ -1517,7 +2554,7 @@ static void delete_texture(uint32_t id) {
   flush_draw();
   if (id >= textures.size() || !textures[id])
     return;
-  if (textures[id]->ready){release_texture_lod_budget(textures[id]);dispose(textures[id]->gpu);}
+  if (textures[id]->ready){release_texture_lod_budget(textures[id]);vram_demote_texture(textures[id]);dispose(textures[id]->gpu);invalidate_bound_tex();}
   delete textures[id];
   textures[id] = nullptr;
 }
@@ -1611,14 +2648,17 @@ extern "C" void native_graphics_shutdown() {
   // Detaching outside a frame waits for the GPU transfer/draw queue, before
   // texture memory used by the last room frame can be freed.
   if(sharp_enabled){for(auto *p:sharp_output)if(p)C3D_RenderTargetDetachOutput(p);}
-  else {C3D_RenderTargetDetachOutput(target);C3D_RenderTargetDetachOutput(right_target);}
+  else {if(target)C3D_RenderTargetDetachOutput(target);if(right_target)C3D_RenderTargetDetachOutput(right_target);}
+#ifdef __3DS__
+  gfxSetWide(false);
+#endif
+  deferred_supported = false;
+  vram_evict_all();
   native_graphics_destroy_interpreter();
   for (unsigned i = 1; i < textures.size(); ++i)
     delete_texture(i);
   textures.clear();
-  for (auto &t : retired)
-    C3D_TexDelete(&t);
-  retired.clear();
+  drain_all_retired();
   clear_shaders();
   C3D_TexDelete(&scalar_ramp);
   for(auto &tex:noise_samples) C3D_TexDelete(&tex);
@@ -1628,10 +2668,16 @@ extern "C" void native_graphics_shutdown() {
   C3D_RenderTargetDelete(watch_target);watch_target=nullptr;
   mesh_cache.clear();
   retained_meshes.clear();
-  if(world_indices)linearFree(world_indices);
+  for(unsigned i=0;i<2;i++) {
+    if(world_indices_buf[i]){linearFree(world_indices_buf[i]);world_indices_buf[i]=nullptr;}
+    if(world_vertices_buf[i]){linearFree(world_vertices_buf[i]);world_vertices_buf[i]=nullptr;}
+    if(vertices_buf[i]){linearFree(vertices_buf[i]);vertices_buf[i]=nullptr;}
+    if(deferred_cmdbuf[i]){linearFree(deferred_cmdbuf[i]);deferred_cmdbuf[i]=nullptr;}
+  }
   world_indices=nullptr;
-  linearFree(vertices);
-  vertices = nullptr;
+  world_vertices=nullptr;
+  vertices=nullptr;
+  if(world_lit_shader){shaderProgramFree(&world_lit_program);DVLB_Free(world_lit_shader);world_lit_shader=nullptr;}
   shaderProgramFree(&world_program);DVLB_Free(world_shader);
   shaderProgramFree(&program);
   DVLB_Free(shader);
@@ -1645,6 +2691,9 @@ extern "C" void native_graphics_shutdown() {
 extern "C" void native_graphics_stop_presenting(void) {
   watch_end_output();
   if(sharp_enabled){for(auto *p:sharp_output)if(p)C3D_RenderTargetDetachOutput(p);}
-  else {C3D_RenderTargetDetachOutput(target);C3D_RenderTargetDetachOutput(right_target);}
+  else {if(target)C3D_RenderTargetDetachOutput(target);if(right_target)C3D_RenderTargetDetachOutput(right_target);}
+#ifdef __3DS__
+  gfxSetWide(false);
+#endif
   C3D_Fini();
 }

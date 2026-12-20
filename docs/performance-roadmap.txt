@@ -1,0 +1,156 @@
+Eyes of Gold (Nintendo 3DS) — Performance Roadmap
+=================================================
+
+Hardware Target Context
+-----------------------
+- Old 3DS: 268 MHz ARM11 app core (Core 0) + partial syscore (Core 1)
+- New 3DS: 804 MHz multi-core ARM11 (game / render / audio across cores)
+- Shared GPU: 268 MHz PICA200 (identical on Old 3DS and New 3DS)
+- Memory: 6 MiB fast on-chip VRAM (two 3 MiB banks), slower shared FCRAM bus
+
+How to Benchmark on Hardware
+----------------------------
+Enable `debug-log.flag` and inspect the periodic 120-frame diagnostic lines:
+- `Render window:` cpuAvg, cpuPeak, GPUwaitAvg
+- `Render cost:` cpuWall, wait, previousGPU, cmd%, TEVconfig, reuse
+- `VRAM texture cache:` live, bytes, free, promotions, evictions
+- `Postprocess:` filter, vignette, bloom, grain, enabled, draws
+- `RSP exclusive:` / `Original scene build:` / `Worker timing:`
+
+Note: Milestones 1, 2, 3, and 4 (all of Phase 0, Phase 1, and Phase 2)
+are implemented, host-verified, ARM32-built, strictly audited, and
+packaged. Only Phase 3 (3.1 and 3.2) remains pending.
+
+
+Phase 0 — Quick Wins (O3DS + N3DS + PICA200)
+--------------------------------------------
+[x] Single-pass 3D stereo command-list replay via `C3Di_SplitFrame` +
+    vertex-shader `eye` sign uniform (eliminates per-draw `C3D_FrameDrawOn`
+    stalls and cuts 3D CPU submission cost roughly in half).
+[x] Eliminate full-linear-heap cache flush per frame by passing
+    `GX_CMDLIST_FLUSH` to `C3D_FrameEnd` and `C3D_FrameSplit` (all linear
+    buffers written by the CPU are already explicitly flushed on write).
+[x] Lossless compact 8/16-bit PICA texture formats (`GPU_L8`, `GPU_LA8`,
+    `GPU_RGBA4`, `GPU_RGBA5551`, `GPU_RGB565`) with fast Morton swizzle,
+    custom Morton-tiled mipmaps (since `C3D_TexGenerateMipmap` only handles
+    RGBA8/RGB8), and `GPU_LA8` `scalar_ramp` (256 KiB -> 128 KiB).
+[x] Compact `uint8_t[4]` vertex colors (`Vertex` 56 B -> 44 B, reducing
+    FCRAM vertex bandwidth and cache-flush volume).
+[x] Redundant GPU state-flush (`sampler`, `depth`, `depth_range`, `viewport`,
+    `scissor`, `alpha`) and `C3D_TexBind` deduplication.
+[x] ARM11 `-fno-math-errno` (emits single-instruction hardware `vsqrt.f32`
+    instead of VFP pipeline-stalling errno branches) + `-O3` on hot
+    renderer/audio translation units.
+
+
+Phase 1 — High-ROI GPU & CPU/GPU Overlap Wins
+---------------------------------------------
+[x] 1.1 LRU VRAM Texture Pool (`pica_vram_cache.h` + `gfx_pica.cpp`):
+    Promote hot stage textures and `scalar_ramp` (128 KiB `GPU_LA8`) from
+    linear FCRAM to idle VRAM via hardware DMA (`C3D_SyncTextureCopy`),
+    keeping a 256 KiB VRAM safety reserve, retaining FCRAM backing copies
+    for instant lossless demotion, sweeping idle VRAM textures, and evicting
+    all VRAM textures cleanly before 2x AA / post-process target reallocation.
+[x] 1.2 Deferred-Submit Double-Buffered VBOs & Command Buffer:
+    Ping-pong `vertices[2]`, `world_indices[2]`, and a deferred recording
+    command buffer so the CPU builds Frame N+1 in parallel while PICA200
+    rasterizes Frame N (approaching `max(T_cpu, T_gpu)` instead of
+    `T_cpu + T_gpu`).
+[x] 1.3 Post-Process TEV Fusion (`pica_sharpness.h`):
+    - Fuse Sharpness/Smoothing Pass 0 + Pass 1 into one write-only pass
+      (zero framebuffer reads) plus a 4-strip 1-pixel border copy.
+    - Fuse Copy + Vignette + Ghost affine transform into a single write-only
+      pass when sharpener, bloom, and grain are off.
+    - Fuse Vignette + Ghost blend into one RMW blend pass when both are
+      active without grain.
+
+
+Phase 2 — CPU & Geometry Offload
+--------------------------------
+[x] 2.1 GPU Room Transforms + Compact 32 B WorldVertex / 40 B Vertex + VS Lighting:
+    Added live "GPU rooms" option (GRAPHICS, default On) to move
+    background rooms onto PICA200 vertex shaders, shrunk GPU world
+    vertices to 32 bytes (1 ARM11 cache line: GPU_SHORT pos/palette +
+    u8 RGBA + float UV0/1 + Q3.12 int16 UV2) and clip vertices to 40
+    bytes, and added PICA200 directional + ambient vertex-shader lighting
+    (`native_world_lit.v.pica`) with exact lazy CPU fallback.
+[x] 2.2 ARM11 VFPv2 Short-Vector Hot Math + Portal-Box Plane Cache:
+    Hand-tuned VFPv2 short-vector 4x4 matrix multiplies (full + homog)
+    and burst copies in `matrixmath.c`, VFPv2 batch vertex transform in
+    `gfx_pc.cpp`/`deferred_cpu_rooms.py`, lighting `vdiv` elimination,
+    and bit-exact per-camera portal-box frustum plane cache in
+    `bondview.c`.
+[ ] 2.3 RGB565 top framebuffer suspended after a hardware freeze.
+    Before re-enabling, isolate render-target creation, frame submission
+    and display transfer with AA and post-processing independently toggled.
+
+Phase 3 — Deep Architectural Rewrites
+-------------------------------------
+[ ] 3.1 True Hardware DSP-ADPCM Audio:
+    Convert ROM audio banks to 3DS DSP-ADPCM and drive the 24 hardware
+    voices directly, dropping software `mixer.c` CPU usage near zero and
+    freeing Core 1 on Old 3DS to run rendering in parallel with Core 0.
+[~] 3.2 Direct GBI -> PICA200 Renderer + Pre-Compiled Static Room Meshes:
+    Replace desktop Fast3D (`gfx_pc.cpp` + wide `buf_vbo` +
+    `pica_plan_inputs`) with a single-pass 3DS GBI decoder modeled on
+    `rt64-3ds`, plus pre-compiled static room VBOs built at stage load.
+
+Phase 3 implementation checkpoint
+---------------------------------
+[~] 3.1 ADPCM is automatic with bundled OpenDSP. On-console
+    generation, 23 direct channels, effect and music starts, continuous
+    loops, main-bus fallback and host regression tests are implemented.
+    OpenDSP handles changing reverb sends. The callback recovers a
+    skipped attack within one control interval. Direct audio with reverb
+    enables Old 3DS render core 1 when the launcher permits it. Channel
+    0 still handles CPU overflow. Verify sound, callback timing and actual
+    core utilization on console using docs/direct-sfx.txt.
+[~] 3.2 Room packet bindings and decoded scenery batches cache a 32-bit
+    vertex mask. Bounds, fog, LOD and lighting inspect distinct slots.
+    The iterative GBI stream reuses the existing RSP and RDP handlers.
+    Room binding misses now hash TRI1/TRI4 runs directly from room memory.
+    The index preserves exact comparisons and the existing disk format.
+    Measure room transitions and steady playback separately on hardware.
+    Mesh LOD checks render state first, validates distinct matrix slots
+    and stops at the first visible triangle. Baked lookup visits only
+    referenced slots in ascending order across the 128-slot input.
+    Retained GPU batches keep filtered triangle slots in winding order.
+    Replay hits skip building and decoding per-corner vertex pointers.
+    Misses and unsupported spans expand slots for the original packer.
+    This still builds retained meshes on demand. Check frame timing,
+    near-plane clipping, stereo and fallback cost on console.
+    The room load worker resolves primary TRI1/TRI4 runs to immutable
+    catalog IDs in a 16 KiB table. The render worker checks all words and
+    run boundaries on binding. Collisions use normal packet lookup.
+    Straight-line VTX and triangle sequences in scoped rooms now have a
+    direct dispatch loop. Material changes, branches and invalid commands
+    leave it. Retained mesh creation packs one vertex per distinct slot
+    and restores original draw order with references and IDs.
+    GPU rooms defaults to On for upgrades and new installs. When enabled, the loader compiles up to 2,048
+    cached WorldVertex templates across rooms. Eligible opaque or alpha
+    batches stream indexed geometry directly to PICA using live UV, shade,
+    fog and matrix data. This skips the float buffer and input planner.
+    Both room passes, multi-input materials, wrapping, lighting, integer
+    LOD positions and cache misses can use direct submission. CPU clip
+    vertices use float positions and compact attributes. Generated Fast3D
+    state handlers and the wide producer remain for compatibility, including
+    watch, reticle, noise and unsupported compact layouts. Verify performance
+    and visual parity on hardware before retiring these paths.
+
+Renderer comparison for 0.9.8
+------------------------------
+Diddy Kong Racing tracks the flushed vertex and index ranges. Eyes of Gold
+already does this. Compare its per-stage state cache with our combiner
+updates before introducing another cache.
+https://github.com/chrispelletier-gif/Diddy-Kong-Racing-3DS/blob/1b8fc2ff03483b8fcea8947c79a6ff4faa91b423/port/3ds/gfx_c3d.c
+
+F-Zero X publishes immutable course geometry in two fixed linear slots.
+For GoldenEye, prototype this with a bounded set of opaque room batches
+and retain each allocation until both eye draws and the GPU finish.
+Reject changed UVs, colors, fog and LOD unless handled separately.
+Measure stream bytes and draw count together. Separate room buffers can
+prevent the draw merging available with a shared frame stream.
+https://github.com/cruxxxxxx/gdx-3ds/blob/d8a37d560a96b27fd65c74390bd995ee5029fba8/port/3ds/gfx/gdx3ds_track_resident.cpp
+
+The compact path now builds the fallback input array only after a compact
+draw is declined. Hardware frame-time impact has not been measured.

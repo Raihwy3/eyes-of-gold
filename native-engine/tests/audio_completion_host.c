@@ -32,7 +32,7 @@ static void sysLogPrintf(int level,const char *fmt,...){(void)level;(void)fmt;}
 static Acmd *alAudioFrame(Acmd *cmd,unsigned *length,s16 *out,unsigned frames){
  assert(out==expected_info->data && frames>=720 && frames<=784);
  assert(submitted==expected_submitted);assert(!g_AudioManager.replyMessageQueue.queued);
- assert(native_dsp_mix_target(123,0,frames));
+ assert(native_dsp_mix_current());
  memset(out,0,frames*4);native_dsp_mix_advance(frames);synthesized++;*length=0;return cmd;
 }
 static int osSendMesg(OSMesgQueue *queue,OSMesg message,int flags){

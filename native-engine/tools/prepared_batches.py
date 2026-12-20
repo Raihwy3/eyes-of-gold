@@ -54,9 +54,7 @@ static bool native_replay_batch(const NativeMeshLod::Triangle *triangles,unsigne
            (a->x==c->x && a->y==c->y && a->z==c->z && a->w==c->w) ||
            (b->x==c->x && b->y==c->y && b->z==c->z && b->w==c->w)))hidden=true;
         if(!hidden && (rsp.geometry_mode&G_CULL_BOTH)) {
-            float cross=native_triangle_facing(a->x,a->y,a->w,b->x,b->y,b->w,c->x,c->y,c->w);
-            unsigned mode=rsp.geometry_mode&G_CULL_BOTH;
-            hidden=mode==G_CULL_BOTH || (mode==G_CULL_FRONT && cross<=0) || (mode==G_CULL_BACK && cross>=0);
+            hidden=native_triangle_stereo_culled(native_cull_mode(rsp.geometry_mode),a->x,a->y,a->w,b->x,b->y,b->w,c->x,c->y,c->w,native_active_stereo_m(false));
         }
         for(unsigned id:ids) {
             unsigned j=remap[id];

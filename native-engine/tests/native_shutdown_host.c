@@ -8,7 +8,7 @@
 static int idle,quit,suspended,presenting_stopped,gfx_stopped,unhooked,drains;
 static int log_worker_started=1,log_worker_exited=1,log_worker_stop;
 static int log_queue,log_file,lifecycle_cookie,sleeps;
-static int ready,stopping,audio_lock,locked,cleared,ndsp_stopped,dsp_mode,opendsp_mode,open_stopped;
+static int ready,stopping,audio_lock,locked,cleared,ndsp_stopped,direct_bank,opendsp_mode,open_stopped;
 static void LightLock_Lock(int *p){assert(p==&audio_lock && !locked);locked=1;}
 static void LightLock_Unlock(int *p){assert(p==&audio_lock && locked);locked=0;}
 static void ndspChnWaveBufClear(int ch){assert(ch==cleared && locked && stopping);cleared++;}
@@ -32,7 +32,7 @@ static int actual_shutdown(void) {
 }
 int main(void) {
  for(int mode=0;mode<4;mode++)for(int busy=0;busy<=1;busy++) {
-  dsp_mode=mode!=0;opendsp_mode=mode>=2;open_stopped=0;
+  direct_bank=mode!=0;opendsp_mode=mode>=2;open_stopped=0;
   idle=!busy;quit=suspended=presenting_stopped=gfx_stopped=unhooked=drains=sleeps=0;
   stopping=log_worker_stop=cleared=ndsp_stopped=0;ready=1;
   assert(actual_shutdown()==0);

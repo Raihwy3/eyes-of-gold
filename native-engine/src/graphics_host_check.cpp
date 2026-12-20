@@ -138,7 +138,8 @@ extern "C" void sysLogPrintf(int, const char *fmt, ...) {
 
   if(!strcmp(fmt,"Material work avoided: stateNoops=%u rectanglePairs=%u")){va_list args;va_start(args,fmt);vprintf(fmt,args);va_end(args);putchar('\n');}
 
-  if(!strcmp(fmt,"Room packets: direct=%u bound=%u fallback=%u bytes=%u")) {
+  if(!strcmp(fmt,"Room packets: direct=%u bound=%u fallback=%u bytes=%u") ||
+     !strcmp(fmt,"Room packets: direct=%u bound=%u precompiled=%u fallback=%u bytes=%u")) {
     va_list args;va_start(args,fmt);room_packet_hits+=va_arg(args,unsigned);room_packet_binds+=va_arg(args,unsigned);va_end(args);
   }
 
@@ -861,6 +862,7 @@ int main(int argc, char **argv) {
     }
     puts("PASS early model faces: complete ordered attributes match CPU reference for BG/props/actors/vehicles, both cull modes, camera rotations and behind-camera views; 32-face hidden batches skip packing and BG depth/fog; PICA winding disabled");
     native_graphics_reference_background(1);
+    native_graphics_reference_background_forced(1);
     for(int kind=1;kind<=4;kind++) {
       gpu_world_probe=retained_probe=false;gpu_positions.clear();native_model_face_scene(kind,0,0,0);auto reference=gpu_positions;
       unsigned before=gpu_world_switches;
@@ -900,6 +902,7 @@ int main(int argc, char **argv) {
     assert(cpu_last_loaded==(cpu_deferred_enabled?255u*3:0u) && cpu_last_resolved==cpu_last_loaded);
     puts("PASS deferred CPU rooms: hidden six-vertex block avoids all transforms/fog; visible and 270-state overflow output matches reference with complete ordered attributes; partial loads keep original load-time state");
     native_graphics_reference_background(0);
+    native_graphics_reference_background_forced(0);
     puts("PASS reference background mode: actual CPU room geometry matches original output while props/actors/vehicles retain GPU transforms");
     for(int repeat=0;repeat<2;repeat++)for(int tier=0;tier<3;tier++)for(int mode=0;mode<2;mode++)for(int opacity:{0,100,128,200,255}) {
       int simple=native_glass_lod_simple(mode,tier);

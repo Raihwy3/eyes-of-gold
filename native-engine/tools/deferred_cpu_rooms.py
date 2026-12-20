@@ -35,18 +35,16 @@ static unsigned native_cpu_room_state() {
     if(native_cpu_room_tag+1>=256)return 0;
     native_cpu_room_states[++native_cpu_room_tag]=state;return native_cpu_room_tag;
 }
-static void native_cpu_room_resolve(unsigned index) {
-    if(index>=MAX_VERTICES)return;
-    auto &p=native_cpu_room_vertices[index];if(!p.pending)return;
-    const auto &s=native_cpu_room_states[p.tag];const auto &m=s.mp;const auto &a=p.xyz;
+static __attribute__((noinline)) void native_vtx_batch_transform(
+    const float mp[4][4], const float (*xyz)[3], float (*out)[4], unsigned count) {
+    native_vtx_transform_f32_batch(mp, xyz, out, count);
+}
+static inline void native_cpu_room_finish(unsigned index, const NativeCpuRoomState &s, float x, float y, float z, float w) {
     auto &v=rsp.loaded_vertices[index];
-    float x=a[0]*m[0][0]+a[1]*m[1][0]+a[2]*m[2][0]+m[3][0];
-    float y=a[0]*m[0][1]+a[1]*m[1][1]+a[2]*m[2][1]+m[3][1];
-    float z=a[0]*m[0][2]+a[1]*m[1][2]+a[2]*m[2][2]+m[3][2];
-    float w=a[0]*m[0][3]+a[1]*m[1][3]+a[2]*m[2][3]+m[3][3];
     if(!s.framebuffer)x=(s.offset*w+x)*s.scale/s.aspect;
     v.x=x;v.y=y;v.z=z;v.w=w;v.clip_rej=0;
-    if(x<-w)v.clip_rej|=1;if(x>w)v.clip_rej|=2;
+    const float native_x_bound=native_stereo_x_bound(w,native_stereo_cull_s,native_stereo_cull_m);
+    if(x<-native_x_bound)v.clip_rej|=1;if(x>native_x_bound)v.clip_rej|=2;
     if(y<-w)v.clip_rej|=4;if(y>w)v.clip_rej|=8;if(z>w)v.clip_rej|=32;
     if(s.custom) {
         v.fog=native_distance_fog_factor(&s.fog,v.z,v.w);
@@ -59,12 +57,22 @@ static void native_cpu_room_resolve(unsigned index) {
     }else {v.fog=s.alpha;v.fog_n=s.vertex_fog?v.fog:v.fog*v.w;}
     native_cpu_room_clear(index);if(native_rsp_profile::enabled)native_cpu_room_resolved++;
 }
-static bool native_cpu_room_prepare(const NativeMeshLod::Triangle *triangles,unsigned count) {
+static void native_cpu_room_resolve(unsigned index) {
+    if(index>=MAX_VERTICES)return;
+    auto &p=native_cpu_room_vertices[index];if(!p.pending)return;
+    const auto &s=native_cpu_room_states[p.tag];const auto &m=s.mp;const auto &a=p.xyz;
+    float x=((a[0]*m[0][0]+a[1]*m[1][0])+a[2]*m[2][0])+m[3][0];
+    float y=((a[0]*m[0][1]+a[1]*m[1][1])+a[2]*m[2][1])+m[3][1];
+    float z=((a[0]*m[0][2]+a[1]*m[1][2])+a[2]*m[2][2])+m[3][2];
+    float w=((a[0]*m[0][3]+a[1]*m[1][3])+a[2]*m[2][3])+m[3][3];
+    native_cpu_room_finish(index,s,x,y,z,w);
+}
+static bool native_cpu_room_prepare(uint32_t mask) {
     if(!native_cpu_room_pending)return false;
-    bool seen[MAX_VERTICES]={},compatible=true;unsigned slots[MAX_VERTICES],n=0,tag=0;
+    bool compatible=true;unsigned slots[32],n=0,tag=0;
     float lo[3]={1.e30f,1.e30f,1.e30f},hi[3]={-1.e30f,-1.e30f,-1.e30f};
-    for(unsigned i=0;i<count;i++)for(unsigned j:{unsigned(triangles[i].a),unsigned(triangles[i].b),unsigned(triangles[i].c)}) {
-        if(seen[j])continue;seen[j]=true;slots[n++]=j;
+    for(;mask;mask&=mask-1) {
+        unsigned j=__builtin_ctz(mask);slots[n++]=j;
         const auto &p=native_cpu_room_vertices[j];
         if(!p.pending){compatible=false;continue;}
         if(tag && tag!=p.tag)compatible=false;tag=p.tag;
@@ -74,12 +82,24 @@ static bool native_cpu_room_prepare(const NativeMeshLod::Triangle *triangles,uns
         const auto &s=native_cpu_room_states[tag];
         if(native_rsp_profile::enabled)native_cpu_room_tested++;
         float end=native_distance_fog_active?native_distance_fog.end_ndc:0;
-        if(native_cpu_room_outside(s.mp,lo,hi,s.framebuffer,s.offset,s.scale,s.aspect,end)) {
+        if(native_cpu_room_outside(s.mp,lo,hi,s.framebuffer,s.offset,s.scale,s.aspect,end,native_stereo_cull_s,native_stereo_cull_m)) {
             if(native_rsp_profile::enabled)native_cpu_room_rejected++;
             return true;
         }
     }
-    for(unsigned i=0;i<n;i++)native_cpu_room_resolve(slots[i]);
+    if(compatible && tag && n>=4) {
+        const auto &s=native_cpu_room_states[tag];
+        float xyz_batch[32][3];
+        float xyzw_batch[32][4];
+        for(unsigned i=0;i<n;i++) {
+            const auto &a=native_cpu_room_vertices[slots[i]].xyz;
+            xyz_batch[i][0]=a[0];xyz_batch[i][1]=a[1];xyz_batch[i][2]=a[2];
+        }
+        native_vtx_batch_transform(s.mp,xyz_batch,xyzw_batch,n);
+        for(unsigned i=0;i<n;i++)native_cpu_room_finish(slots[i],s,xyzw_batch[i][0],xyzw_batch[i][1],xyzw_batch[i][2],xyzw_batch[i][3]);
+    } else {
+        for(unsigned i=0;i<n;i++)native_cpu_room_resolve(slots[i]);
+    }
     return false;
 }
 '''
@@ -109,8 +129,8 @@ static bool native_cpu_room_prepare(const NativeMeshLod::Triangle *triangles,uns
 ''')
     needle='        const PortFloatVtx* v = &vertices[i];'
     replace(needle,needle+'\n        native_cpu_room_clear(dest_index);')
-    needle='    unsigned native_batch_visibility=native_gpu_batch_visibility(entry.triangles,entry.count);'
-    replace(needle,'    if(native_cpu_room_prepare(entry.triangles,entry.count))return count;\n'+needle)
+    needle='    unsigned native_batch_visibility=native_gpu_batch_visibility(vertex_mask);'
+    replace(needle,'    if(native_cpu_room_prepare(vertex_mask))return count;\n'+needle)
     needle='    memset(native_gpu_vertices,0,sizeof native_gpu_vertices);'
     replace(needle,needle+'''
     memset(native_cpu_room_vertices,0,sizeof native_cpu_room_vertices);native_cpu_room_tag=native_cpu_room_pending=0;

@@ -47,12 +47,10 @@ static unsigned native_run_scenery_batch(Gfx *cmd) {
     }
     if(!count)return 0;
     const auto &entry=native_scenery_batches.get(words,count,(uint8_t)G_TRI1,(uint8_t)G_TRI4);
-    // Validate before touching RSP cache entries. A malformed/extended list
-    // falls back as a whole rather than partially consuming its commands.
-    for(unsigned i=0;i<entry.count;i++) {
-        const auto &t=entry.triangles[i];
-        if(t.a>=MAX_VERTICES || t.b>=MAX_VERTICES || t.c>=MAX_VERTICES)return 0;
-    }
+    // Validate before touching RSP cache entries. Extended indices
+    // return to the original interpreter before any state is changed.
+    static_assert(MAX_VERTICES>=32);
+    if(!vertex_mask && entry.count)return 0;
     native_rsp_profile::Scope profile(native_rsp_profile::batch);
     LoadedVertex *emit[NativeSceneryBatches::max_triangles*3];unsigned pending=0;
     bool prepared=false;
@@ -90,9 +88,7 @@ static unsigned native_run_scenery_batch(Gfx *cmd) {
             }
             hidden=(a->clip_rej & b->clip_rej & c->clip_rej)!=0;
             if(!hidden && (rsp.geometry_mode&G_CULL_BOTH)) {
-                float cross=native_triangle_facing(a->x,a->y,a->w,b->x,b->y,b->w,c->x,c->y,c->w);
-                unsigned mode=rsp.geometry_mode&G_CULL_BOTH;
-                hidden=mode==G_CULL_BOTH || (mode==G_CULL_FRONT && cross<=0) || (mode==G_CULL_BACK && cross>=0);
+                hidden=native_triangle_stereo_culled(native_cull_mode(rsp.geometry_mode),a->x,a->y,a->w,b->x,b->y,b->w,c->x,c->y,c->w,native_active_stereo_m(false));
             }
         }
         if(native_rsp_profile::enabled) {
