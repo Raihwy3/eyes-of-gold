@@ -18144,8 +18144,8 @@
       "unit": "options.c",
       "section": ".rodata.native_menu_option_text.part.0.str1.4",
       "destination": ".data.eog_rom_strings_40a9d37ad92ea36d",
-      "bytes": 143,
-      "sha256": "887d62b84cbdad3cd1b93b4a61c8ff3fce263821ef315302b4e2d07055cf551c",
+      "bytes": 187,
+      "sha256": "8a3abb7876ac50f911eba5cb77c786fe5f876938349d2eca2cd0d99168a0b8a9",
       "rows": [
         {
           "unit": "options.c",
@@ -18174,8 +18174,8 @@
         },
         {
           "unit": "options.c",
-          "symbol": "eog_rom_string_40a9d37ad92ea36d_68",
-          "link_name": "eog_rom_string_40a9d37ad92ea36d_68",
+          "symbol": "eog_rom_string_40a9d37ad92ea36d_94",
+          "link_name": "eog_rom_string_40a9d37ad92ea36d_94",
           "bytes": 6,
           "bank": "cdata",
           "source_offset": 196252,
@@ -18267,8 +18267,8 @@
       "unit": "options.c",
       "section": ".rodata.str1.4",
       "destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-      "bytes": 2466,
-      "sha256": "c03e9d0b383aa8144481783e0db85e97173f0b17144d13cd2e1876bea329489d",
+      "bytes": 2478,
+      "sha256": "b0e7909ab23aca25cbe78600b2858b72c109919e450673e7da61c2b6b0e00afb",
       "rows": [
         {
           "unit": "options.c",
@@ -18297,7 +18297,7 @@
           "hash": 1846448950,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 684,
+          "pool_offset": 700,
           "storage": "zeroed-string-pool"
         },
         {
@@ -18327,7 +18327,7 @@
           "hash": 2330612647,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 688,
+          "pool_offset": 704,
           "storage": "zeroed-string-pool"
         },
         {
@@ -18357,7 +18357,7 @@
           "hash": 3017214158,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 696,
+          "pool_offset": 712,
           "storage": "zeroed-string-pool"
         },
         {
@@ -18387,7 +18387,7 @@
           "hash": 277228041,
           "pool_section": ".rodata.str1.4",
           "pool_destination": ".data.eog_rom_strings_e9a9d8b2d00906ec",
-          "pool_offset": 700,
+          "pool_offset": 716,
           "storage": "zeroed-string-pool"
         }
       ]

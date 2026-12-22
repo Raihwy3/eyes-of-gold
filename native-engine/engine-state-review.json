@@ -498,6 +498,11 @@
       "evidence": "Reviewed options.o assembly and source: native_watch_options.h page ID arrays (including Controls and Accessibility), native_options_bridge.h custom labels/choices, native_bottom_watch.h navigation state and six custom page headings. No original game-content definitions; ROM-matching string ranges are zeroed by rom-string-layout.json."
     },
     {
+      "symbol": "levels.16",
+      "review": "independently authored native menu/control implementation data",
+      "evidence": "Edge AA labels in native_options_bridge.h (Off/Low/Medium/High and native_dcaa_label from native_settings.c)."
+    },
+    {
       "symbol": "glass.3",
       "review": "independently authored native menu/control implementation data",
       "evidence": "Reviewed options.o assembly and source: native_watch_options.h page ID arrays (including Controls and Accessibility), native_options_bridge.h custom labels/choices, native_bottom_watch.h navigation state and six custom page headings. No original game-content definitions; ROM-matching string ranges are zeroed by rom-string-layout.json."
@@ -780,7 +785,7 @@
     {
       "symbol": "rows.32",
       "review": "independently authored native menu/control implementation data",
-      "evidence": "Independently authored 1.7 Custom control rebind labels/tables and shifted local static tables in native_watch_options.h, native_watch_ui.h, native_bottom_watch.h, and native_options_bridge.h; no original game-content definitions."
+      "evidence": "Experimental watch menu in native_watch_options.h: guard visibility, guard rate, clock, Edge AA and Back (27, 28, 53, 68, 10001)."
     },
     {
       "symbol": "rows.33",

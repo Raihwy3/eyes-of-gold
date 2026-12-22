@@ -30,6 +30,9 @@
 #include "pica_decal_depth.h"
 #include "native_cart.h"
 #include "native_settings.h"
+extern "C" {
+#include "native_input.h"
+}
 #include "native_bottom.h"
 #include "native_watch_mirror.h"
 #include "native_theme.h"
@@ -1777,6 +1780,7 @@ static bool configure_top_samples(int scale,bool fast_color=false,bool wide=fals
   if(!wide && !right){C3D_RenderTargetDelete(left);return false;}
 #ifdef __3DS__
   gfxSetWide(wide);
+  if(!wide)gfxSet3D(true);
 #endif
   const unsigned flags=(top_output_flags&~GX_TRANSFER_IN_FORMAT(7))|
     GX_TRANSFER_IN_FORMAT(fast_color?GX_TRANSFER_FMT_RGB565:GX_TRANSFER_FMT_RGBA8)|
@@ -1790,11 +1794,14 @@ static bool configure_top_samples(int scale,bool fast_color=false,bool wide=fals
   return true;
 }
 #include "pica_sharpness.h"
+static int active_edge_aa(){return native_setting_aa()==NATIVE_AA_DCAA?NATIVE_EDGE_AA_DCAA:native_setting_edge_aa();}
 static void update_sharp_targets(int samples,int strength,bool fast_color=false,bool wide=false) {
   if(wide)samples=1;
-  post_vignette=native_setting_vignette();post_vignette_mode=native_setting_vignette_mode();post_bloom=native_setting_bloom();post_grain=native_setting_grain();
-  bool wanted=strength || post_vignette || post_bloom || post_grain || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active;
-  if(wanted==sharp_enabled && samples==top_sample_scale && fast_color==top_fast_color && wide==top_wide_mode){sharp_strength=strength;return;}
+  post_vignette=native_setting_vignette();post_vignette_mode=native_setting_vignette_mode();post_bloom=native_setting_bloom();post_grain=native_setting_grain();post_edge_aa=active_edge_aa();
+  const bool need_edge_aa=edge_aa_needs_target(post_edge_aa);
+  const bool have_edge_aa=edge_aa_mid_rt!=nullptr;
+  bool wanted=strength || post_vignette || post_bloom || post_grain || post_edge_aa || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active;
+  if(wanted==sharp_enabled && need_edge_aa==have_edge_aa && samples==top_sample_scale && fast_color==top_fast_color && wide==top_wide_mode){sharp_strength=strength;return;}
   if(!wanted && !sharp_enabled)return; // AA-only path remains unchanged.
   // Rebuild the small watch target last too. Keeping it in the middle of
   // either VRAM bank leaves holes too small for a padded scene surface.
@@ -1802,20 +1809,20 @@ static void update_sharp_targets(int samples,int strength,bool fast_color=false,
   if(watch_target){C3D_RenderTargetDelete(watch_target);watch_target=nullptr;}
   sharp_release_targets();
   vram_evict_all();
-  if(wanted && sharp_create_targets(samples,fast_color,wide)) {
+  if(wanted && sharp_create_targets(samples,fast_color,wide,need_edge_aa)) {
     watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
     if(watch_target) {
-    sharp_strength=strength;sysLogPrintf(2,"Sharpness enabled: strength=%d samples=%d wide=%d (%s)",strength,samples,wide?1:0,fast_color?"RGB565":"RGB8");return;
+    sharp_strength=strength;sysLogPrintf(2,"Sharpness enabled: strength=%d edge_aa=%d samples=%d wide=%d (%s)",strength,post_edge_aa,samples,wide?1:0,fast_color?"RGB565":"RGB8");return;
     }
   }
-  sharp_release_targets();native_setting_set_stereo_ghost_contrast(100);native_setting_set_stereo_black_floor(0);native_setting_set_sharpness(0);native_setting_set_vignette(0);native_setting_set_bloom(0);native_setting_set_grain(0);sharp_strength=post_vignette=post_bloom=post_grain=0;
+  sharp_release_targets();native_setting_set_stereo_ghost_contrast(100);native_setting_set_stereo_black_floor(0);native_setting_set_sharpness(0);native_setting_set_vignette(0);native_setting_set_bloom(0);native_setting_set_grain(0);if(native_setting_aa()==NATIVE_AA_DCAA)native_setting_set_aa(NATIVE_AA_OFF);native_setting_set_edge_aa(0);sharp_strength=post_vignette=post_bloom=post_grain=post_edge_aa=0;
   if(!configure_top_samples(samples,fast_color,wide)) {
     if(!wide || !configure_top_samples(samples,fast_color,false)) {
       if(samples==1 || !configure_top_samples(1,fast_color,false)) {
         if(!fast_color || !configure_top_samples(1,false,false))sysFatalError("Native PICA: cannot restore screen targets");
         native_setting_set_fast_color(0);
       }
-      native_setting_set_aa(top_sample_scale==2);
+      if(native_setting_aa()==NATIVE_AA_SUPERSAMPLING)native_setting_set_aa(top_sample_scale==2?NATIVE_AA_SUPERSAMPLING:NATIVE_AA_OFF);
     }
     if(!top_wide_mode && wide)native_setting_set_wide_mode(0);
   }
@@ -2184,6 +2191,7 @@ static void start() {
   // Reallocate only at frame boundaries, before C3D_FrameBegin. Watch/menu
   // changes are atomically sampled once here, never during an active draw.
   const bool prev_sharp=sharp_enabled;
+  const bool prev_edge_aa=edge_aa_mid_rt!=nullptr;
   const int prev_samples=top_sample_scale;
   const bool prev_fast_color=top_fast_color;
   const bool prev_wide=top_wide_mode;
@@ -2193,20 +2201,21 @@ static void start() {
   const bool slider_on=false;
 #endif
   const bool want_wide=native_setting_wide_mode()!=0 && !slider_on;
-  int requested_samples=!want_wide && native_setting_aa()?2:1;
+  int requested_samples=!want_wide && native_setting_aa()==NATIVE_AA_SUPERSAMPLING?2:1;
   bool requested_fast_color=native_setting_fast_color()!=0;
-  const bool want_sharp=bool(native_setting_sharpness() || native_setting_vignette() || native_setting_bloom() || native_setting_grain() || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active);
-  if(want_wide!=top_wide_mode || requested_samples!=top_sample_scale || requested_fast_color!=top_fast_color || want_sharp!=sharp_enabled)discard_stereo_snapshot();
+  const int want_edge_aa=active_edge_aa();
+  const bool want_sharp=bool(native_setting_sharpness() || native_setting_vignette() || native_setting_bloom() || native_setting_grain() || want_edge_aa || native_stereo_options::ghost(native_setting_stereo_ghost_contrast(),native_setting_stereo_black_floor()).active);
+  if(want_wide!=top_wide_mode || requested_samples!=top_sample_scale || requested_fast_color!=top_fast_color || want_sharp!=sharp_enabled || edge_aa_needs_target(want_edge_aa)!=prev_edge_aa)discard_stereo_snapshot();
   update_sharp_targets(requested_samples,native_setting_sharpness(),requested_fast_color,want_wide);
-  requested_samples=!want_wide && native_setting_aa()?2:1;
+  requested_samples=!want_wide && native_setting_aa()==NATIVE_AA_SUPERSAMPLING?2:1;
   requested_fast_color=native_setting_fast_color()!=0;
   if(!sharp_enabled && (want_wide!=top_wide_mode || requested_samples!=top_sample_scale || requested_fast_color!=top_fast_color) && !configure_top_samples(requested_samples,requested_fast_color,want_wide)) {
-    native_setting_set_aa(top_sample_scale==2);
+    if(native_setting_aa()==NATIVE_AA_SUPERSAMPLING)native_setting_set_aa(top_sample_scale==2?NATIVE_AA_SUPERSAMPLING:NATIVE_AA_OFF);
     native_setting_set_fast_color(top_fast_color?1:0);
     if(!top_wide_mode && want_wide)native_setting_set_wide_mode(0);
     sysLogPrintf(2,"Display target change cancelled: insufficient framebuffer memory; old output retained");
   }
-  const bool targets_reconfigured=(sharp_enabled!=prev_sharp) || (top_sample_scale!=prev_samples) || (top_fast_color!=prev_fast_color) || (top_wide_mode!=prev_wide);
+  const bool targets_reconfigured=(sharp_enabled!=prev_sharp) || ((edge_aa_mid_rt!=nullptr)!=prev_edge_aa) || (top_sample_scale!=prev_samples) || (top_fast_color!=prev_fast_color) || (top_wide_mode!=prev_wide);
   invalidate_render_state_caches();tev_configs=tev_reuses=0;
   flushed_vertices=flushed_world_vertices=flushed_indices=0;stereo_replay_count=0;stereo_replay_active=false;
   deferred_recording=false;deferred_used_this_frame=false;in_gpu_frame=false;
@@ -2432,7 +2441,14 @@ static void end() {
 #else
   finish_stereo_replay();
 #endif
-  sharp_present();
+  DcaaView view=DcaaView::Normal;
+#ifdef __3DS__
+  if(post_edge_aa==NATIVE_EDGE_AA_DCAA && !frontend_ui && !watch_seen) {
+    const unsigned keys=native_input_menu_buttons();
+    if(keys&KEY_SELECT)view=(keys&KEY_L)?DcaaView::Mask:DcaaView::Split;
+  }
+#endif
+  sharp_present(view);
   const u64 elapsed=svcGetSystemTick()-cpu_frame_start;
   const u64 frame_cpu_ticks=elapsed>frame_wait_ticks?elapsed-frame_wait_ticks:0;
   static u64 window_cpu_ticks,window_wait_ticks,window_peak_ticks;
@@ -2480,7 +2496,7 @@ static void end() {
     sysLogPrintf(2,"Clip census: near=%u far=%u behind=%u",near_vertices,far_vertices,behind_vertices);
     sysLogPrintf(2,"Material cache: hits=%u builds=%u; GPU submissions=%u merged=%u",material_hits,material_builds,gpu_draws,merged_draws);
     sysLogPrintf(2,"Retained frame stream: parts=%u",retained_streamed_parts);
-    sysLogPrintf(2,"Postprocess: filter=%d vignette=%d bloom=%d grain=%d enabled=%d draws=%u",sharp_strength,post_vignette,post_bloom,post_grain,sharp_enabled,sharp_draw_count());
+    sysLogPrintf(2,"Postprocess: filter=%d edge_aa=%d vignette=%d bloom=%d grain=%d enabled=%d draws=%u",sharp_strength,post_edge_aa,post_vignette,post_bloom,post_grain,sharp_enabled,sharp_draw_count(view));
 #ifdef __3DS__
     sysLogPrintf(2,"VRAM texture cache: live=%u bytes=%uKB free=%uKB promotions=%u evictions=%u",vram_stats.live_count,vram_stats.live_bytes/1024,(unsigned)(vramSpaceFree()/1024),vram_stats.promotions,vram_stats.evictions);
 #endif

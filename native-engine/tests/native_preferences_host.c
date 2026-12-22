@@ -237,7 +237,10 @@ int main(void) {
     assert(native_setting_glass()==1);native_setting_set_glass(0);native_settings_init(directory);assert(native_setting_glass()==0);
     assert(native_setting_sensitivity()==75);native_setting_set_sensitivity(17);assert(native_setting_sensitivity()==75);
     assert(native_setting_fps()==30);native_setting_set_fps(45);assert(native_setting_fps()==30);
-    assert(native_setting_aa()==0);native_setting_set_aa(2);assert(native_setting_aa()==0);
+    assert(native_setting_aa()==0);native_setting_set_aa(NATIVE_AA_DCAA);assert(native_setting_aa()==NATIVE_AA_DCAA);
+    native_settings_init(directory);assert(native_setting_aa()==NATIVE_AA_DCAA);
+    native_setting_set_aa(NATIVE_AA_COUNT);assert(native_setting_aa()==NATIVE_AA_DCAA);
+    native_setting_set_aa(0);assert(native_setting_aa()==0);
     assert(native_setting_fast_color()==0);
     native_setting_set_fast_color(1);native_settings_init(directory);assert(native_setting_fast_color()==0);
     native_setting_set_fast_color(2);assert(native_setting_fast_color()==0);
@@ -265,6 +268,10 @@ int main(void) {
     native_setting_set_wide_mode(1);native_settings_init(directory);
     assert(native_setting_wide_mode() && !native_setting_fast_color());
     native_setting_set_wide_mode(0);
+    assert(!native_setting_edge_aa());
+    native_setting_set_edge_aa(NATIVE_EDGE_AA_DCAA);native_settings_init(directory);
+    assert(native_setting_edge_aa()==NATIVE_EDGE_AA_DCAA);
+    native_setting_set_edge_aa(0);
     native_setting_set_style(9);
     native_settings_init(directory);assert(!native_setting_fast_color() && native_setting_style()==9);
     f=fopen(path,"w");assert(f);fputs("EOGSETTINGS1\ncontrol_style=8\ncrosshair_colour=1\nwatch_colour=2\naspect=0\ngpu_rooms=0\naudio_mixer=0\n",f);fclose(f);

@@ -112,9 +112,11 @@ void C3D_BlendingColor(u32 colour){ghost_blend_colour=colour;}
 
 int native_setting_aa(void){return test_aa;}
 void native_setting_set_aa(int value){test_aa=value;}
-static int test_wide_mode=0;
+static int test_wide_mode=0,test_edge_aa=0;
 int native_setting_wide_mode(void){return test_wide_mode;}
 void native_setting_set_wide_mode(int value){test_wide_mode=value;}
+int native_setting_edge_aa(void){return test_edge_aa;}
+void native_setting_set_edge_aa(int value){test_edge_aa=value;}
 int native_setting_fast_color(void){return test_fast_color;}
 void native_setting_set_fast_color(int value){test_fast_color=value;}
 int native_setting_sharpness(void){return test_sharpness;}
@@ -1693,6 +1695,188 @@ int main(int argc,char **argv) {
    assert(!live_targets && !live_sharp_textures);
    in_frame=saved_in_frame;
    puts("PASS native 800x240 Wide Mode: direct 240x800 and post-process 256x1024->240x800 targets, 2x horizontal viewport/scissor, restore and zero leaks");
+ }
+ // 2-pass DOT3 RGB Edge-Aware AA: TEV math, standalone, combined post, Wide 800x240 and zero leaks.
+ {
+   auto eval_dot3_aa=[&](int strength,const float c[3],const float l[3],const float r[3],float out_rgb[3],float &out_a) {
+     if(strength==NATIVE_EDGE_AA_DCAA)post_dcaa_stages();
+     else post_edge_aa_stages(strength);
+     float prev_rgb[3]={0,0,0},prev_a=1.f,buffer[3]={};
+     for(int s=0;s<6;s++) {
+       const C3D_TexEnv &e=driver.env[s];
+       const float cr=(e.color&255)/255.f,cg=((e.color>>8)&255)/255.f,cb=((e.color>>16)&255)/255.f,ca=((e.color>>24)&255)/255.f;
+       float vr[3][3]={},va[3]={};
+       for(int k=0;k<3;k++) {
+         unsigned sr=(e.srcRgb>>(k*4))&15u,opr=(e.opRgb>>(k*4))&15u;
+         float src[3]={0,0,0},sa=1.f;
+         if(sr==GPU_TEXTURE0){memcpy(src,c,12);sa=1.f;}
+         else if(sr==GPU_TEXTURE1){memcpy(src,l,12);sa=1.f;}
+         else if(sr==GPU_TEXTURE2){memcpy(src,r,12);sa=1.f;}
+         else if(sr==GPU_PREVIOUS){memcpy(src,prev_rgb,12);sa=prev_a;}
+         else if(sr==GPU_PREVIOUS_BUFFER){assert(s>=2);memcpy(src,buffer,12);}
+         else if(sr==GPU_CONSTANT){src[0]=cr;src[1]=cg;src[2]=cb;sa=ca;}
+         for(int ch=0;ch<3;ch++) {
+           if(opr==GPU_TEVOP_RGB_SRC_COLOR)vr[k][ch]=src[ch];
+           else if(opr==GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR)vr[k][ch]=1.f-src[ch];
+           else if(opr==GPU_TEVOP_RGB_SRC_ALPHA)vr[k][ch]=sa;
+           else if(opr==GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA)vr[k][ch]=1.f-sa;
+         }
+         unsigned sa_src=(e.srcAlpha>>(k*4))&15u,opa=(e.opAlpha>>(k*4))&15u;
+         float aval=sa_src==GPU_PREVIOUS?prev_a:sa_src==GPU_CONSTANT?ca:1.f;
+         if(opa==GPU_TEVOP_A_SRC_R || opa==GPU_TEVOP_A_ONE_MINUS_SRC_R) {
+           assert(sa_src==GPU_PREVIOUS);
+           aval=prev_rgb[0];
+         }
+         va[k]=(opa==GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA || opa==GPU_TEVOP_A_ONE_MINUS_SRC_R)?1.f-aval:aval;
+       }
+       const float rgb_scale=e.scaleRgb==GPU_TEVSCALE_4?4.f:e.scaleRgb==GPU_TEVSCALE_2?2.f:1.f;
+       const float a_scale=e.scaleAlpha==GPU_TEVSCALE_4?4.f:e.scaleAlpha==GPU_TEVSCALE_2?2.f:1.f;
+       float next_rgb[3]={0,0,0},next_a=prev_a;
+       if(e.funcRgb==GPU_DOT3_RGBA || e.funcRgb==GPU_DOT3_RGB) {
+         float dot=0.f;
+         for(int ch=0;ch<3;ch++)dot+=(vr[0][ch]-.5f)*(vr[1][ch]-.5f);
+         float res=std::clamp(4.f*dot*rgb_scale,0.f,1.f);
+         next_rgb[0]=next_rgb[1]=next_rgb[2]=res;
+         if(e.funcRgb==GPU_DOT3_RGBA)next_a=res;
+       } else {
+         for(int ch=0;ch<3;ch++) {
+           float v=e.funcRgb==GPU_INTERPOLATE?vr[0][ch]*vr[2][ch]+vr[1][ch]*(1.f-vr[2][ch]):
+                   e.funcRgb==GPU_ADD_SIGNED?vr[0][ch]+vr[1][ch]-.5f:
+                   e.funcRgb==GPU_MODULATE?vr[0][ch]*vr[1][ch]:vr[0][ch];
+           next_rgb[ch]=std::clamp(v*rgb_scale,0.f,1.f);
+         }
+         float av=e.funcAlpha==GPU_MODULATE?va[0]*va[1]:
+                  e.funcAlpha==GPU_ADD?va[0]+va[1]:
+                  e.funcAlpha==GPU_SUBTRACT?va[0]-va[1]:va[0];
+         next_a=std::clamp(av*a_scale,0.f,1.f);
+       }
+       if(driver.buffer_rgb&(1u<<s))memcpy(buffer,next_rgb,12);
+       memcpy(prev_rgb,next_rgb,12);prev_a=next_a;
+     }
+     memcpy(out_rgb,prev_rgb,12);out_a=prev_a;
+   };
+   const float flat[3]={0.4f,0.5f,0.6f};
+   const float edge_c[3]={1.f,1.f,1.f},edge_l[3]={1.f,1.f,1.f},edge_r[3]={0.f,0.f,0.f};
+   const float tex_c[3]={0.55f,0.55f,0.55f},tex_l[3]={0.55f,0.55f,0.55f},tex_r[3]={0.45f,0.45f,0.45f};
+   for(int level=1;level<=3;level++) {
+     float out[3],oa=0.f;
+     eval_dot3_aa(level,flat,flat,flat,out,oa);
+     assert(fabsf(out[0]-flat[0])<1e-5f && fabsf(out[1]-flat[1])<1e-5f && fabsf(out[2]-flat[2])<1e-5f && fabsf(oa-1.f)<1e-5f);
+     eval_dot3_aa(level,edge_c,edge_l,edge_r,out,oa);
+     // Full contrast edge: B=0.5, blur=(1+0.5)/2=0.75, w=1.0 -> out ~= 0.75
+     assert(fabsf(out[0]-0.75f)<0.01f && fabsf(oa-1.f)<1e-5f);
+     eval_dot3_aa(level,tex_c,tex_l,tex_r,out,oa);
+     // Low-contrast 10% texture: quadratic weight stays tiny -> out remains very close to 0.55
+     assert(fabsf(out[0]-tex_c[0])<0.005f && fabsf(oa-1.f)<1e-5f);
+   }
+   const bool saved_in_frame=in_frame;in_frame=false;stereo_active=false;
+   // Emulate the two successive source-alpha blends. Each diagonal samples
+   // the original scene even when the previous pass has changed the output.
+   auto dcaa=[&](float centre,float a,float b,float d,float e) {
+     float c[3]={centre,centre,centre};
+     float dst=centre;
+     auto blend=[&](float left,float right) {
+       float l[3]={left,left,left},r[3]={right,right,right},rgb[3],alpha;
+       eval_dot3_aa(NATIVE_EDGE_AA_DCAA,c,l,r,rgb,alpha);
+       dst=dst*(1-alpha)+rgb[0]*alpha;
+     };
+     blend(a,b);
+     blend(d,e);
+     return dst;
+   };
+   assert(dcaa(.5f,.5f,.5f,.5f,.5f)==.5f);
+   assert(fabsf(dcaa(.5f,0,1,.25f,.75f)-.5f)<.001f);
+   // No baseline blur on subtle texture, straight edges or saturated strokes.
+   assert(dcaa(.5f,.49f,.49f,.49f,.49f)==.5f);
+   assert(dcaa(1,1,.5f,.5f,1)==1);
+   assert(dcaa(1,.5f,.5f,.5f,.5f)==1);
+   assert(dcaa(0,.75f,.75f,.75f,.75f)==0);
+   // A half-gray vertical stroke and stair corner at 3/4 texel.
+   assert(dcaa(.5f,.125f,.125f,.125f,.125f)==.5f);
+   float step=dcaa(.5f,.40625f,.125f,.5f,.03125f);
+   assert(step>.35f && step<.37f);
+   assert(dcaa(.5f,.5f,.03125f,.40625f,.125f)==step);
+   assert(fabsf(step+dcaa(.5f,.59375f,.875f,.5f,.96875f)-1)<1e-5f);
+   // Standalone Edge AA in 1x normal mode
+   test_edge_aa=2;update_sharp_targets(1,0,false,false);
+   assert(sharp_enabled && edge_aa_mid_rt && edge_aa_mid_tex.data && edge_aa_mid_tex.width==256 && edge_aa_mid_tex.height==512);
+   in_frame=true;size_t before_aa=recorded.size();sharp_present();in_frame=false;
+   assert(recorded.size()>before_aa && sharp_draw_count()==4u);
+   // Combined Edge AA + Vignette (writes V-pass back to target, then vignette to sharp_output)
+   test_vignette=1;update_sharp_targets(1,0,false,false);
+   in_frame=true;sharp_present();in_frame=false;
+   assert(sharp_draw_count()==5u);
+   // Edge AA + Wide 800x240 mode
+   test_vignette=0;update_sharp_targets(1,0,false,true);
+   assert(sharp_enabled && top_wide_mode && edge_aa_mid_tex.width==256 && edge_aa_mid_tex.height==1024);
+   in_frame=true;sharp_present();in_frame=false;
+   // Switch from separable AA to DCAA, including live wide and stereo output.
+   test_edge_aa=NATIVE_EDGE_AA_DCAA;
+   for(bool wide:{true,false})for(int samples:{1,2})for(bool fast:{false,true}) {
+     if(wide && samples==2)continue;
+     stereo_active=!wide;
+     update_sharp_targets(samples,0,fast,wide);
+     const unsigned eyes=wide?1:2;
+     assert(sharp_enabled && !edge_aa_mid_rt && !edge_aa_mid_tex.data && live_sharp_textures==eyes);
+     size_t start=recorded.size();unsigned calls=submissions;
+     in_frame=true;sharp_present();in_frame=false;
+     assert(submissions-calls==3*eyes && sharp_draw_count()==3*eyes);
+     assert(recorded.size()-start==18*eyes);
+     for(unsigned eye=0;eye<eyes;eye++) {
+       size_t base=start+eye*18;
+       assert(recorded[base].used_uv==1);
+       assert(recorded[base].state.blend_src==GPU_ONE && recorded[base].state.blend_dst==GPU_ZERO);
+       assert(recorded[base].pos[0]==-1 && recorded[base+4].pos[0]==1);
+       assert(recorded[base].pos[1]==-1 && recorded[base+4].pos[1]==1);
+       for(unsigned pass=0;pass<2;pass++) {
+         const auto &v=recorded[base+6+pass*6];
+         const auto &s=v.state;
+         assert(s.target==(uintptr_t)sharp_output[eye] && v.used_uv==7 && s.buffer_rgb==1);
+         assert(s.scissor[0]==1 && s.scissor[1]==1 && s.scissor[2]==240*samples-1 && s.scissor[3]==(wide?799:399));
+         assert(s.blend_src==GPU_SRC_ALPHA && s.blend_dst==GPU_ONE_MINUS_SRC_ALPHA);
+         for(int unit=0;unit<3;unit++) {
+           assert(s.textures[unit]==(uintptr_t)sharp_tex[eye].data);
+           assert(s.texture_params[unit]==(unit?sharp_linear[eye]:sharp_tex[eye]).param);
+         }
+         assert(v.uv[1][0]*sharp_tex[eye].width==.75f && v.uv[1][1]*sharp_tex[eye].height==(pass?-.75f:.75f));
+         assert(v.uv[2][0]==-v.uv[1][0] && v.uv[2][1]==-v.uv[1][1]);
+       }
+     }
+     assert(!driver.buffer_rgb && !driver.buffer_alpha);
+     for(auto view:{DcaaView::Split,DcaaView::Mask}) {
+       start=recorded.size();
+       calls=submissions;
+       in_frame=true;sharp_present(view);in_frame=false;
+       assert(submissions-calls==4*eyes && sharp_draw_count(view)==4*eyes);
+       for(unsigned eye=0;eye<eyes;eye++) {
+         const size_t base=start+24*eye;
+         unsigned mid=wide?400:200;
+         for(unsigned i:{6u,12u}) {
+           const auto &s=recorded[base+i].state;
+           assert(s.scissor[1]==1 && s.scissor[3]==mid);
+           assert(s.env[5].funcRgb==(view==DcaaView::Mask?GPU_REPLACE:GPU_INTERPOLATE));
+         }
+         const auto &seam=recorded[base+18].state;
+         assert(seam.scissor[1]==mid && seam.scissor[3]==mid+(wide?2:1));
+         assert(seam.blend_dst==GPU_ZERO && !seam.buffer_rgb);
+       }
+     }
+   }
+   stereo_active=false;
+   test_vignette=test_bloom=test_grain=1;
+   update_sharp_targets(1,2,false,false);
+   unsigned calls=submissions;
+   in_frame=true;sharp_present();in_frame=false;
+   assert(submissions-calls==12 && sharp_draw_count()==12 && !edge_aa_mid_rt);
+   test_vignette=test_bloom=test_grain=0;
+   puts("PASS DCAA: corner weight, straight edges, gradients, diagonal UVs, per-eye blend, wide, 2x, RGB565 and combined effects");
+   // Turn off and verify clean teardown
+   test_edge_aa=0;update_sharp_targets(1,0,false,false);
+   assert(!sharp_enabled && !edge_aa_mid_rt && !edge_aa_mid_tex.data);
+   sharp_release_targets();if(watch_target){C3D_RenderTargetDelete(watch_target);watch_target=nullptr;}
+   assert(!live_targets && !live_sharp_textures);
+   in_frame=saved_in_frame;
+   puts("PASS 2-pass DOT3 RGB Edge-Aware AA: exact GPU_DOT3_RGBA quadratic TEV math, standalone/combined/Wide800x240 passes and zero leaks");
  }
 
 #endif

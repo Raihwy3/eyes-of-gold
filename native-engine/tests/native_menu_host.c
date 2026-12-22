@@ -333,7 +333,13 @@ int main(void) {
     native_menu_option_change(62,2);assert(native_setting_custom_digital_move()==2);
     native_menu_option_change(11,-1);assert(native_setting_crosshair()==6);
     native_menu_option_change(12,-1);assert(native_setting_watch()==6);
-    native_menu_option_change(13,1);assert(!native_setting_aa());
+    char aa_text[24];
+    assert(!strcmp(native_menu_option_label(13),"Antialiasing\n"));
+    assert(!strcmp(native_menu_option_text(13,aa_text,sizeof aa_text),"Supersampling\n"));
+    native_menu_option_change(13,1);assert(native_setting_aa()==NATIVE_AA_DCAA);
+    assert(!strcmp(native_menu_option_text(13,aa_text,sizeof aa_text),"DCAA\n"));
+    native_menu_option_change(13,1);assert(native_setting_aa()==NATIVE_AA_OFF);
+    assert(!strcmp(native_menu_option_text(13,aa_text,sizeof aa_text),"Off\n"));
     native_menu_option_change(14,-1);assert(native_setting_fps()==30);
     native_menu_option_change(15,1);assert(native_setting_sensitivity()==275);
     native_menu_option_change(16,1);assert(native_setting_sharpness()==1);

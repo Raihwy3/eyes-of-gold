@@ -97,7 +97,7 @@ void native_menu_option_change(int row,int direction) {
     if(row==26){native_setting_set_unlock_all(!native_setting_unlock_all());return;}
     int value=native_menu_option_value(row);
     if(row==1 || row==2){value+=direction*5;if(value<0)value=0;if(value>100)value=100;int volume=(value*32767+50)/100;native_setting_set_volume(row==2,volume);if(row==1)set_mTrack2Vol(volume);else sndApplyVolumeAllSfxSlot(volume);return;}
-    int count=row==22?5:row>=23?4:row==20?5:row==21?2:row==0?8:row==9 || row==10?3:row==11?7:row==12?7:row==15?40:row==16?7:row>=17?3:2;
+    int count=row==22?5:row>=23?4:row==20?5:row==21?2:row==0?8:row==9 || row==10 || row==13?NATIVE_AA_COUNT:row==11?7:row==12?7:row==15?40:row==16?7:row>=17?3:2;
     value=(value+direction+count)%count;
     if(row==0){int style=value>=4?value+4:value;native_setting_set_style(style);if(g_CurrentPlayer)cur_player_set_control_type(style);}
     else if(row<=10){native_setting_set_game(row-3,value);game_options_entries[row-3].current_value=value;}
@@ -118,7 +118,7 @@ void native_menu_option_change(int row,int direction) {
 }
 const char *native_menu_option_label(int row) {
     if(row==NATIVE_MENU_GYRO_ENTRY)return "Gyro\n";
-    static const char *const labels[]={0,"Music volume\n","Effects volume\n",0,0,0,0,0,0,0,"Aspect ratio\n","Crosshair colour\n","Watch colour\n","Supersampling\n","FPS limit\n","Look horizontal\n","Image filter\n","Vignette\n","Bloom\n","Film grain\n","Watch skin\n","Glass detail\n","LOD strength\n","View distance\n","Vignette when\n","" /* retired mixer slot, keep later option IDs stable */,"Unlock everything\n","Guard LOS (exp)\n","Guard AI rate\n","Gyro look\n","Gyro sensitivity\n","Touch sensitivity\n","Flick stick (exp)\n","Gyro space\n","Local turn axis\n","Calibrate gyro\n","Aim lock\n","Stamina sway\n","Steady scope\n","Aim movement\n","3D strength\n","Gyro filter\n","Look vertical\n","Always crosshair\n","Auto convergence\n","Convergence\n","Pop-out limit\n","HUD depth\n","Crosshair depth\n","Ghost contrast\n","Black floor\n","Crosshair style\n","Crosshair opacity\n","Console watch time\n","1.7 Sticks\n","1.7 Fire\n","1.7 Aim\n","1.7 Action\n","1.7 Weapon\n","1.7 Reload\n","1.7 Crouch\n","1.7 Digital aim\n","1.7 Digital move\n","Swap aim stick\n","Circle Pad deadzone\n","C-stick deadzone\n","GPU rooms\n","Wide 800x240\n"};
+    static const char *const labels[]={0,"Music volume\n","Effects volume\n",0,0,0,0,0,0,0,"Aspect ratio\n","Crosshair colour\n","Watch colour\n","Antialiasing\n","FPS limit\n","Look horizontal\n","Image filter\n","Vignette\n","Bloom\n","Film grain\n","Watch skin\n","Glass detail\n","LOD strength\n","View distance\n","Vignette when\n","" /* retired mixer slot, keep later option IDs stable */,"Unlock everything\n","Guard LOS (exp)\n","Guard AI rate\n","Gyro look\n","Gyro sensitivity\n","Touch sensitivity\n","Flick stick (exp)\n","Gyro space\n","Local turn axis\n","Calibrate gyro\n","Aim lock\n","Stamina sway\n","Steady scope\n","Aim movement\n","3D strength\n","Gyro filter\n","Look vertical\n","Always crosshair\n","Auto convergence\n","Convergence\n","Pop-out limit\n","HUD depth\n","Crosshair depth\n","Ghost contrast\n","Black floor\n","Crosshair style\n","Crosshair opacity\n","Console watch time\n","1.7 Sticks\n","1.7 Fire\n","1.7 Aim\n","1.7 Action\n","1.7 Weapon\n","1.7 Reload\n","1.7 Crouch\n","1.7 Digital aim\n","1.7 Digital move\n","Swap aim stick\n","Circle Pad deadzone\n","C-stick deadzone\n","GPU rooms\n","Wide 800x240\n"};
     if(row==0)return (const char *)langGet(getStringID(LOPTIONS,OPTION_STR_32_CONTROLSTYLE_LF));
     if(row>=3 && row<=9)return (const char *)langGet(game_options_entries[row-3].text[0]);
     return row>=0 && row<NATIVE_MENU_OPTIONS_COUNT?labels[row]:"\n";
@@ -178,6 +178,7 @@ const char *native_menu_option_text(int row,char *buffer,unsigned size) {
     if(row>=3 && row<=9)return (const char *)langGet(game_options_entries[row-3].text[value+1]);
     if(row==10)return native_aspect_label(value);
     if(row==11 || row==12)return native_colour_name(row==12,value);
+    if(row==13){static const char *const modes[]={"Off\n","Supersampling\n",native_dcaa_label};return modes[value];}
     return value?"On\n":"Off\n";
 }
 void native_menu_options_restore_audio(void) {
