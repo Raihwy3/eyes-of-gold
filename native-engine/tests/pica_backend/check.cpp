@@ -161,7 +161,7 @@ static void record_vertex(int i) {
      auto *data=static_cast<WorldVertex *>(driver_vertices);
      for(unsigned k=0;k<4;k++)out.pos[k]=float(data[i].pos[k]);
      for(unsigned c=0;c<4;c++)out.colour[c]=data[i].color[c]/255.f;
-     const unsigned stride_regs=world_lit_active?5u:4u;
+     const unsigned stride_regs=world_lit_active?6u:4u;
      const unsigned cap=world_lit_active?WORLD_LIT_PALETTE_SIZE:WORLD_PALETTE_SIZE;
      const int base=world_lit_active?world_lit_matrix_uniform:world_matrix_uniform;
      unsigned row=unsigned(data[i].pos[3]);assert(row%stride_regs==0 && row<cap*stride_regs);
@@ -177,12 +177,15 @@ static void record_vertex(int i) {
        float ny=float(data[i].color[1])-128.f;
        float nz=float(data[i].color[2])-128.f;
        const auto &ld=C3D_FVUnif[0][base+row+4];
+       const auto &ld1=C3D_FVUnif[0][base+row+5];
        const auto &lc=C3D_FVUnif[0][world_lit_color_uniform];
+       const auto &lc1=C3D_FVUnif[0][world_lit_color1_uniform];
        const auto &ac=C3D_FVUnif[0][world_lit_ambient_uniform];
        float d=std::max(0.f,nx*ld.x+ny*ld.y+nz*ld.z);
-       out.colour[0]=std::min(1.f,d*lc.x+ac.x);
-       out.colour[1]=std::min(1.f,d*lc.y+ac.y);
-       out.colour[2]=std::min(1.f,d*lc.z+ac.z);
+       float d1=std::max(0.f,nx*ld1.x+ny*ld1.y+nz*ld1.z);
+       out.colour[0]=std::min(1.f,d*lc.x+d1*lc1.x+ac.x);
+       out.colour[1]=std::min(1.f,d*lc.y+d1*lc1.y+ac.y);
+       out.colour[2]=std::min(1.f,d*lc.z+d1*lc1.z+ac.z);
        out.colour[3]=float(data[i].color[3])/255.f;
      }
      memcpy(out.uv,data[i].uv,sizeof data[i].uv);
@@ -294,7 +297,7 @@ int main(int argc,char **argv) {
 #ifndef BACKEND_REFERENCE
  world_vertices=static_cast<WorldVertex *>(calloc(MAX_VERTICES,sizeof(WorldVertex)));assert(world_vertices);
  world_lit_tilt_uniform=0;world_lit_stereo_uniform=4;world_lit_eye_uniform=5;
- world_lit_matrix_uniform=6;world_lit_color_uniform=86;world_lit_ambient_uniform=87;
+ world_lit_matrix_uniform=6;world_lit_color_uniform=84;world_lit_color1_uniform=85;world_lit_ambient_uniform=86;
 #endif
  driver_vertices=vertices;
  scalar_ramp.data=reinterpret_cast<void *>(1004);
@@ -1631,7 +1634,7 @@ int main(int argc,char **argv) {
    DVLB_s dummy_dvlb={};
    world_lit_shader=&dummy_dvlb;
    world_lit_tilt_uniform=0;world_lit_stereo_uniform=4;world_lit_eye_uniform=5;
-   world_lit_matrix_uniform=6;world_lit_color_uniform=86;world_lit_ambient_uniform=87;
+   world_lit_matrix_uniform=6;world_lit_color_uniform=84;world_lit_color1_uniform=85;world_lit_ambient_uniform=86;
    assert(native_pica_gpu_world_lit_supported()==0 || world_indices!=nullptr);
    auto *elements=static_cast<uint16_t *>(calloc(MAX_VERTICES,sizeof(uint16_t)));assert(elements);
    world_indices=elements;world_index_count=0;

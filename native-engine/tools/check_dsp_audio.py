@@ -18,7 +18,7 @@ def main():
         a=source.index('void aEnvMixerImpl(');b=source.index('\n/* ------------------------------------------------------------------------ */',a)
         return source[a:b]
     (out/'native-env-reference.h').write_text(env_body(original).replace('void aEnvMixerImpl(', 'void original_env('))
-    (out/'native-env-dsp.h').write_text(env_body(patched))
+    (out/'native-env-dsp.h').write_text('#include "native_arm11_envmix.h"\n'+env_body(patched))
     binary=out/'envelope-check'
     build_probe.run(['gcc',*flags,'-fno-strict-aliasing','-I'+str(out),common,build.TARGET/'tests/dsp_envelope_host.c','-o',binary])
     print(build_probe.run([binary],env=env).stdout)

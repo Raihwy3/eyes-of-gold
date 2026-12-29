@@ -1,9 +1,10 @@
-; Model-space world path with directional + ambient vertex lighting and bounded stereo.
+; Model-space world path with 2-directional + ambient vertex lighting and bounded stereo.
 .fvec tilt[4]
 .fvec stereo
 .fvec eye
-.fvec world[80]
+.fvec world[78]
 .fvec light_col
+.fvec light1_col
 .fvec ambient_col
 .constf constants(0.0, 1.0, 0.00392156862745098, -128.0)
 .constf uv2_scale(0.000244140625, 0.000244140625, 0.0, 0.0)
@@ -18,8 +19,8 @@
 .alias uv1 v3
 .alias uv2 v4
 .proc main
- ; Position W carries the first row (stride 5) of a lit rigid-part entry:
- ; world[a0.x + 0..3] = 4x4 transform, world[a0.x + 4] = model-space light dir / 127.
+ ; Position W carries the first row (stride 6) of a lit rigid-part entry:
+ ; world[a0.x + 0..3] = 4x4 transform, world[a0.x + 4..5] = model-space light0/1 dir / 127.
  mova a0.x, inpos.wwww
  mov r0.xyz, inpos
  mov r0.w, constants.y
@@ -42,11 +43,15 @@
  add outpos.y, r2.yyyy, r3.zzzz
  mov outpos.z, r1.z
  mov outpos.w, r1.w
- ; Directional + ambient lighting: incolor.xyz = signed int8 normal + 128, w = alpha.
+ ; 2-directional + ambient lighting: incolor.xyz = signed int8 normal + 128, w = alpha.
  add r5.xyz, constants.www, incolor.xyz
  dp3 r5.w, world[a0.x+4].xyz, r5.xyz
  max r5.w, constants.xxx, r5.w
  mul r6.xyz, light_col.xyz, r5.www
+ dp3 r5.w, world[a0.x+5].xyz, r5.xyz
+ max r5.w, constants.xxx, r5.w
+ mul r7.xyz, light1_col.xyz, r5.www
+ add r6.xyz, r6.xyz, r7.xyz
  add r6.xyz, ambient_col.xyz, r6.xyz
  min outcolor.xyz, constants.yyy, r6.xyz
  mul outcolor.w, constants.zzz, incolor.w

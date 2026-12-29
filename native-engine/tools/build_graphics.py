@@ -23,8 +23,8 @@ def graphics_objects():
     for name in ('graphics_scene.c','gfx_native.cpp','gfx_pica.cpp','display_3ds.c','pica_inputs.cpp','native_room.c','native_motion.c','baseline_options.c'):
         obj=out/(name+'.o');cpp=name.endswith('.cpp')
         if name in ('gfx_pica.cpp','display_3ds.c','pica_inputs.cpp'):
-            opt='-O3' if name in ('gfx_pica.cpp','pica_inputs.cpp') else '-O2'
-            flags=[*arch,'-std=gnu++20' if cpp else '-std=gnu11',opt,*(['-fno-rtti','-fno-exceptions'] if cpp else []),'-Wall','-Wextra','-Werror','-D__3DS__',
+            opt=['-O3','-fomit-frame-pointer'] if name in ('gfx_pica.cpp','pica_inputs.cpp') else ['-O2']
+            flags=[*arch,'-std=gnu++20' if cpp else '-std=gnu11',*opt,*(['-fno-rtti','-fno-exceptions'] if cpp else []),'-Wall','-Wextra','-Werror','-D__3DS__',
                    '-I'+str(build.TARGET/'include'),'-I'+str(out),'-I'+str(build.UP/'port/fast3d'),'-I/opt/devkitpro/libctru/include']
         else:
             flags=build_probe.engine_args()

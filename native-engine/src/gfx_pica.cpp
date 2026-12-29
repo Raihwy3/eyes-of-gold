@@ -73,13 +73,12 @@ struct Texture {
   bool in_vram, vram_queued;
   unsigned cms, cmt;
 };
+#include "arm11/arm11_fast3d.h"
 static inline int16_t s16_uv2(float v) {
-  float scaled = std::clamp(v * 4096.f, -32768.f, 32767.f);
-  return static_cast<int16_t>(scaled >= 0.f ? scaled + .5f : scaled - .5f);
+  return arm11_s16_round_sat_asm(v * 4096.f);
 }
 static inline int16_t s16_pos(float v) {
-  float clamped = std::clamp(v, -32768.f, 32767.f);
-  return static_cast<int16_t>(clamped >= 0.f ? clamped + .5f : clamped - .5f);
+  return arm11_s16_round_sat_asm(v);
 }
 struct Vertex {
   float pos[4];
@@ -214,14 +213,14 @@ static inline void bind_tex(int unit,C3D_Tex *tex) {
 static DVLB_s *world_shader,*world_lit_shader;
 static shaderProgram_s world_program,world_lit_program;
 static int world_lit_tilt_uniform,world_lit_stereo_uniform,world_lit_eye_uniform=5;
-static int world_lit_matrix_uniform,world_lit_color_uniform,world_lit_ambient_uniform;
+static int world_lit_matrix_uniform,world_lit_color_uniform,world_lit_color1_uniform,world_lit_ambient_uniform;
 static bool gpu_world,world_lit_active;
 static unsigned gpu_world_draws,gpu_world_lit_draws;
-static constexpr unsigned WORLD_PALETTE_SIZE=20,WORLD_LIT_PALETTE_SIZE=16;
+static constexpr unsigned WORLD_PALETTE_SIZE=20,WORLD_LIT_PALETTE_SIZE=13;
 static bool world_palette_active;
 static unsigned world_palette_count,world_palette_row,world_palette_cull,clip_cull;
 static unsigned world_palette_switches,world_palette_continued,world_palette_rollovers;
-static float world_lit_color[3],world_lit_ambient[3];
+static float world_lit_color[3],world_lit_color1[3],world_lit_ambient[3];
 static std::vector<ShaderProgram *> shaders;
 static std::vector<Texture *> textures(1, nullptr);
 static std::vector<C3D_Tex> retired[2];
@@ -509,6 +508,7 @@ extern "C" int native_pica_gpu_world(const NativeGpuWorld *world) {
   bool cull_change=world && world_palette_active && world->cull!=world_palette_cull;
   bool light_col_change=want_lit && world_lit_active &&
     (memcmp(world->light_col,world_lit_color,sizeof world_lit_color)!=0 ||
+     memcmp(world->light1_col,world_lit_color1,sizeof world_lit_color1)!=0 ||
      memcmp(world->ambient_col,world_lit_ambient,sizeof world_lit_ambient)!=0);
   static const bool single_matrix=getenv("EOG_DISABLE_MATRIX_PALETTE")!=nullptr;
   const unsigned palette_cap=want_lit?WORLD_LIT_PALETTE_SIZE:WORLD_PALETTE_SIZE;
@@ -528,14 +528,17 @@ extern "C" int native_pica_gpu_world(const NativeGpuWorld *world) {
   }
   if(want_lit && (entering || shader_change || light_col_change)) {
     memcpy(world_lit_color,world->light_col,sizeof world_lit_color);
+    memcpy(world_lit_color1,world->light1_col,sizeof world_lit_color1);
     memcpy(world_lit_ambient,world->ambient_col,sizeof world_lit_ambient);
     C3D_FVUnifSet(GPU_VERTEX_SHADER,world_lit_color_uniform,
                   world_lit_color[0],world_lit_color[1],world_lit_color[2],0.f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,world_lit_color1_uniform,
+                  world_lit_color1[0],world_lit_color1[1],world_lit_color1[2],0.f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER,world_lit_ambient_uniform,
                   world_lit_ambient[0],world_lit_ambient[1],world_lit_ambient[2],0.f);
   }
   if(barrier)world_palette_count=0;
-  const unsigned stride_regs=want_lit?5u:4u;
+  const unsigned stride_regs=want_lit?6u:4u;
   world_palette_row=world_palette_count*stride_regs;
   const int matrix_base=want_lit?world_lit_matrix_uniform:world_matrix_uniform;
   // Form PICA depth BEFORE the shader's float24 matrix multiply. Subtracting
@@ -549,9 +552,12 @@ extern "C" int native_pica_gpu_world(const NativeGpuWorld *world) {
   if(world)for(unsigned row=0;row<4;row++)
     C3D_FVUnifSet(GPU_VERTEX_SHADER,matrix_base+world_palette_row+row,
       rows[row][0],rows[row][1],rows[row][2],rows[row][3]);
-  if(want_lit)
+  if(want_lit) {
     C3D_FVUnifSet(GPU_VERTEX_SHADER,matrix_base+world_palette_row+4,
       world->light_dir[0],world->light_dir[1],world->light_dir[2],0.f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER,matrix_base+world_palette_row+5,
+      world->light1_dir[0],world->light1_dir[1],world->light1_dir[2],0.f);
+  }
   if(world){++world_palette_count;world_palette_cull=world->cull;}
   if(!world || entering || cull_change)
     C3D_CullFace(!world || !world->cull?GPU_CULL_NONE:world->cull==1?GPU_CULL_FRONT_CCW:GPU_CULL_BACK_CCW);
@@ -1137,7 +1143,7 @@ static void configure_signed_debris(MaterialSetup &built,const float constant[4]
   built.signed_alpha=true;
 }
 static unsigned byte(float v) {
-  return unsigned(std::clamp(v, 0.f, 1.f) * 255.f + .5f);
+  return unsigned(arm11_unorm_to_u8_asm(v));
 }
 static inline uint8_t u8_color(float v) {
   return static_cast<uint8_t>(byte(v));
@@ -1774,7 +1780,8 @@ static bool configure_top_samples(int scale,bool fast_color=false,bool wide=fals
   }
 #endif
   const GPU_COLORBUF fmt=fast_color?GPU_RB_RGB565:GPU_RB_RGBA8;
-  C3D_RenderTarget *left=C3D_RenderTargetCreate(240*scale,wide?800:400,fmt,GPU_RB_DEPTH24_STENCIL8);
+  const GPU_DEPTHBUF depth_fmt=wide?GPU_RB_DEPTH16:GPU_RB_DEPTH24_STENCIL8;
+  C3D_RenderTarget *left=C3D_RenderTargetCreate(240*scale,wide?800:400,fmt,depth_fmt);
   if(!left)return false;
   C3D_RenderTarget *right=wide?nullptr:C3D_RenderTargetCreate(240*scale,400,fmt,GPU_RB_DEPTH24_STENCIL8);
   if(!wide && !right){C3D_RenderTargetDelete(left);return false;}
@@ -1794,7 +1801,14 @@ static bool configure_top_samples(int scale,bool fast_color=false,bool wide=fals
   return true;
 }
 #include "pica_sharpness.h"
-static int active_edge_aa(){return native_setting_aa()==NATIVE_AA_DCAA?NATIVE_EDGE_AA_DCAA:native_setting_edge_aa();}
+static int active_edge_aa(){
+  if(native_setting_aa()==NATIVE_AA_DCAA)return NATIVE_EDGE_AA_DCAA;
+#ifdef __3DS__
+  return 0;
+#else
+  return native_setting_edge_aa();
+#endif
+}
 static void update_sharp_targets(int samples,int strength,bool fast_color=false,bool wide=false) {
   if(wide)samples=1;
   post_vignette=native_setting_vignette();post_vignette_mode=native_setting_vignette_mode();post_bloom=native_setting_bloom();post_grain=native_setting_grain();post_edge_aa=active_edge_aa();
@@ -1810,7 +1824,7 @@ static void update_sharp_targets(int samples,int strength,bool fast_color=false,
   sharp_release_targets();
   vram_evict_all();
   if(wanted && sharp_create_targets(samples,fast_color,wide,need_edge_aa)) {
-    watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+    watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH16);
     if(watch_target) {
     sharp_strength=strength;sysLogPrintf(2,"Sharpness enabled: strength=%d edge_aa=%d samples=%d wide=%d (%s)",strength,post_edge_aa,samples,wide?1:0,fast_color?"RGB565":"RGB8");return;
     }
@@ -1826,7 +1840,7 @@ static void update_sharp_targets(int samples,int strength,bool fast_color=false,
     }
     if(!top_wide_mode && wide)native_setting_set_wide_mode(0);
   }
-  watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+  watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH16);
   if(!watch_target)sysFatalError("Native PICA: cannot restore watch target");
   sysLogPrintf(2,"Sharpness off: normal output restored%s",strength?" (insufficient VRAM for filter)":"");
 }
@@ -2085,7 +2099,7 @@ static void init() {
   while(cmd_size >= 0x80000 && !C3D_Init(cmd_size)) cmd_size -= 0x40000;
   if(cmd_size < 0x80000)sysFatalError("Native PICA: initialization failed");
   sysLogPrintf(2,"PICA command buffer: %u KB (limit %u words)",(unsigned)(cmd_size/1024),(unsigned)(cmd_size/4));
-  const bool startup_aa=native_setting_aa()!=0;
+  const bool startup_aa=native_setting_aa()==NATIVE_AA_SUPERSAMPLING;
   if(!configure_top_samples(startup_aa?2:1,native_setting_fast_color()!=0)) {
     if(!startup_aa || !configure_top_samples(1,native_setting_fast_color()!=0)) {
       if(!native_setting_fast_color() || !configure_top_samples(1,false))sysFatalError("Native PICA: render target allocation failed");
@@ -2093,7 +2107,7 @@ static void init() {
     }
     native_setting_set_aa(top_sample_scale==2);sysLogPrintf(2,"AA disabled: insufficient framebuffer memory");
   }
-  watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH24_STENCIL8);
+  watch_target=C3D_RenderTargetCreate(240,320,GPU_RB_RGBA8,GPU_RB_DEPTH16);
   if(!watch_target)sysFatalError("Native PICA: watch output allocation failed");
   C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
   C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE,
@@ -2128,10 +2142,11 @@ static void init() {
   world_lit_eye_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"eye");
   world_lit_matrix_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"world");
   world_lit_color_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"light_col");
+  world_lit_color1_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"light1_col");
   world_lit_ambient_uniform=shaderInstanceGetUniformLocation(world_lit_program.vertexShader,"ambient_col");
   if(world_lit_tilt_uniform<0 || world_lit_stereo_uniform<0 || world_lit_eye_uniform<0 ||
-     world_lit_matrix_uniform<0 || world_lit_color_uniform<0 || world_lit_ambient_uniform<0 ||
-     world_lit_matrix_uniform+WORLD_LIT_PALETTE_SIZE*5>96)
+     world_lit_matrix_uniform<0 || world_lit_color_uniform<0 || world_lit_color1_uniform<0 || world_lit_ambient_uniform<0 ||
+     world_lit_matrix_uniform+WORLD_LIT_PALETTE_SIZE*6>96)
     sysFatalError("Native PICA: world lit uniforms missing/overflow");
   if (!C3D_TexInit(&scalar_ramp, 256, 256, GPU_LA8))
     sysFatalError("Native PICA: scalar ramp allocation");
@@ -2441,14 +2456,7 @@ static void end() {
 #else
   finish_stereo_replay();
 #endif
-  DcaaView view=DcaaView::Normal;
-#ifdef __3DS__
-  if(post_edge_aa==NATIVE_EDGE_AA_DCAA && !frontend_ui && !watch_seen) {
-    const unsigned keys=native_input_menu_buttons();
-    if(keys&KEY_SELECT)view=(keys&KEY_L)?DcaaView::Mask:DcaaView::Split;
-  }
-#endif
-  sharp_present(view);
+  sharp_present();
   const u64 elapsed=svcGetSystemTick()-cpu_frame_start;
   const u64 frame_cpu_ticks=elapsed>frame_wait_ticks?elapsed-frame_wait_ticks:0;
   static u64 window_cpu_ticks,window_wait_ticks,window_peak_ticks;
@@ -2496,7 +2504,7 @@ static void end() {
     sysLogPrintf(2,"Clip census: near=%u far=%u behind=%u",near_vertices,far_vertices,behind_vertices);
     sysLogPrintf(2,"Material cache: hits=%u builds=%u; GPU submissions=%u merged=%u",material_hits,material_builds,gpu_draws,merged_draws);
     sysLogPrintf(2,"Retained frame stream: parts=%u",retained_streamed_parts);
-    sysLogPrintf(2,"Postprocess: filter=%d edge_aa=%d vignette=%d bloom=%d grain=%d enabled=%d draws=%u",sharp_strength,post_edge_aa,post_vignette,post_bloom,post_grain,sharp_enabled,sharp_draw_count(view));
+    sysLogPrintf(2,"Postprocess: filter=%d edge_aa=%d vignette=%d bloom=%d grain=%d enabled=%d draws=%u",sharp_strength,post_edge_aa,post_vignette,post_bloom,post_grain,sharp_enabled,sharp_draw_count());
 #ifdef __3DS__
     sysLogPrintf(2,"VRAM texture cache: live=%u bytes=%uKB free=%uKB promotions=%u evictions=%u",vram_stats.live_count,vram_stats.live_bytes/1024,(unsigned)(vramSpaceFree()/1024),vram_stats.promotions,vram_stats.evictions);
 #endif

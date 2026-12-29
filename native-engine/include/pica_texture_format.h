@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include "arm11/arm11_texture.h"
 
 /* Lossless compact PICA200 texture format selection, Morton-tiled swizzling,
  * and direct Morton-tiled 2x2 mipmap generation (libcitro3d's
@@ -30,49 +31,10 @@ inline unsigned pica_tex_bpp(GPU_TEXCOLOR fmt) {
 
 inline GPU_TEXCOLOR pica_choose_texture_format(const uint8_t *rgba, unsigned w,
                                                unsigned h) {
-  bool all_opaque = true;
-  bool all_binary_alpha = true;
-  bool all_gray = true;
-  bool all_rgba4 = true;
-  bool all_5551 = true;
-  const size_t count = size_t(w) * size_t(h);
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t r = rgba[i * 4];
-    const uint8_t g = rgba[i * 4 + 1];
-    const uint8_t b = rgba[i * 4 + 2];
-    const uint8_t a = rgba[i * 4 + 3];
-    if (a != 255) {
-      all_opaque = false;
-      if (a != 0)
-        all_binary_alpha = false;
-    }
-    if (all_gray && (r != g || g != b))
-      all_gray = false;
-    if (all_rgba4 &&
-        (((r ^ (r >> 4)) | (g ^ (g >> 4)) | (b ^ (b >> 4)) | (a ^ (a >> 4))) &
-         15u) != 0)
-      all_rgba4 = false;
-    if (all_5551) {
-      const uint8_t r5 = uint8_t(((r >> 3) << 3) | (r >> 5));
-      const uint8_t g5 = uint8_t(((g >> 3) << 3) | (g >> 5));
-      const uint8_t b5 = uint8_t(((b >> 3) << 3) | (b >> 5));
-      if (r != r5 || g != g5 || b != b5)
-        all_5551 = false;
-    }
-    if (!all_opaque && !all_binary_alpha && !all_gray && !all_rgba4 && !all_5551)
-      return GPU_RGBA8;
-  }
-  if (all_gray && all_opaque)
-    return GPU_L8;
-  if (all_gray)
-    return GPU_LA8;
-  if (all_rgba4)
-    return GPU_RGBA4;
-  if (all_binary_alpha && all_5551)
-    return GPU_RGBA5551;
-  if (all_opaque)
-    return GPU_RGB565;
-  return GPU_RGBA8;
+  unsigned fmt = (((uintptr_t)rgba & 3u) == 0)
+                     ? arm11_tex_choose_format_c(rgba, w, h)
+                     : arm11_tex_choose_format_ref(rgba, w, h);
+  return static_cast<GPU_TEXCOLOR>(fmt);
 }
 
 inline void pica_store_texel(uint8_t *out, const uint8_t *src,
@@ -117,40 +79,7 @@ inline void pica_store_texel(uint8_t *out, const uint8_t *src,
 inline void pica_swizzle_texture(const uint8_t *rgba, unsigned w, unsigned h,
                                  uint8_t *dst, unsigned pw, unsigned ph,
                                  GPU_TEXCOLOR fmt) {
-  static constexpr uint8_t morton_xy[8] = {0, 1, 4, 5, 16, 17, 20, 21};
-  const unsigned bpp = pica_tex_bpp(fmt);
-  const unsigned tiles_x = pw >> 3;
-  const unsigned tiles_y = ph >> 3;
-  const size_t tile_bytes = 64u * bpp;
-  for (unsigned ty = 0; ty < tiles_y; ++ty) {
-    const unsigned y0 = ty << 3;
-    const bool full_y = y0 + 8u <= h;
-    for (unsigned tx = 0; tx < tiles_x; ++tx) {
-      const unsigned x0 = tx << 3;
-      uint8_t *tile = dst + (size_t(ty) * tiles_x + tx) * tile_bytes;
-      if (full_y && x0 + 8u <= w) {
-        for (unsigned ly = 0; ly < 8; ++ly) {
-          const unsigned my = unsigned(morton_xy[ly]) << 1;
-          const uint8_t *row = rgba + (size_t(y0 + ly) * w + x0) * 4u;
-          for (unsigned lx = 0; lx < 8; ++lx) {
-            pica_store_texel(tile + (my + morton_xy[lx]) * bpp, row + lx * 4u,
-                             fmt);
-          }
-        }
-      } else {
-        for (unsigned ly = 0; ly < 8; ++ly) {
-          const unsigned my = unsigned(morton_xy[ly]) << 1;
-          const unsigned sy = std::min(y0 + ly, h - 1u);
-          const uint8_t *row = rgba + size_t(sy) * w * 4u;
-          for (unsigned lx = 0; lx < 8; ++lx) {
-            const unsigned sx = std::min(x0 + lx, w - 1u);
-            pica_store_texel(tile + (my + morton_xy[lx]) * bpp, row + sx * 4u,
-                             fmt);
-          }
-        }
-      }
-    }
-  }
+  arm11_tex_swizzle_asm(rgba, w, h, dst, pw, ph, static_cast<unsigned>(fmt));
 }
 
 inline void pica_avg_texel(uint8_t *out, const uint8_t *in, GPU_TEXCOLOR fmt) {

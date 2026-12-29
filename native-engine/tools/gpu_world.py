@@ -25,8 +25,9 @@ static unsigned native_gpu_matrix_tag;
 static float native_gpu_matrix_rows[4][4];
 static float native_gpu_matrices[512][4][4];
 struct NativeGpuLight {
-    float dir[3],col[3],amb[3],coeffs[3];
-    uint8_t col_u8[3],amb_u8[3];
+    float dir[3],col[3],dir1[3],col1[3],amb[3],coeffs[3],coeffs1[3];
+    uint8_t col_u8[3],col1_u8[3],amb_u8[3];
+    uint8_t num_dir;
 };
 static NativeGpuLight native_gpu_lights[256];
 static unsigned native_gpu_light_tag;
@@ -69,6 +70,14 @@ struct LoadedVertex {''')
         gg+=intensity*L.col_u8[1];
         b+=intensity*L.col_u8[2];
     }
+    if(L.num_dir>1) {
+        float i1=(g.nx*L.coeffs1[0]+g.ny*L.coeffs1[1]+g.nz*L.coeffs1[2])*(1.0f/127.0f);
+        if(i1>0.0f) {
+            r+=i1*L.col1_u8[0];
+            gg+=i1*L.col1_u8[1];
+            b+=i1*L.col1_u8[2];
+        }
+    }
     v.color.r=r>255?255:r;
     v.color.g=gg>255?255:gg;
     v.color.b=b>255?255:b;
@@ -103,11 +112,12 @@ static void native_gpu_resolve(unsigned index) {
         }else gpu_load=false;
     }
     bool gpu_lit_load=gpu_load && (rsp.geometry_mode & G_LIGHTING) && !(rsp.geometry_mode & G_TEXTURE_GEN) &&
-        rsp.current_num_lights==2 && native_pica_gpu_world_lit_supported && native_pica_gpu_world_lit_supported();
+        (rsp.current_num_lights==2 || rsp.current_num_lights==3) && native_pica_gpu_world_lit_supported && native_pica_gpu_world_lit_supported();
     unsigned cur_light_tag=0;
     if(gpu_lit_load) {
         if(rsp.lights_changed) {
-            calculate_normal_dir(&rsp.current_lights[0],rsp.current_lights_coeffs[0]);
+            for(int i=0;i<rsp.current_num_lights-1;i++)
+                calculate_normal_dir(&rsp.current_lights[i],rsp.current_lights_coeffs[i]);
             if(rsp.lookat_enabled) {
                 calculate_normal_dir(&rsp.lookat[0],rsp.current_lookat_coeffs[0]);
                 calculate_normal_dir(&rsp.lookat[1],rsp.current_lookat_coeffs[1]);
@@ -115,12 +125,20 @@ static void native_gpu_resolve(unsigned index) {
             rsp.lights_changed=false;
         }
         NativeGpuLight L={};
+        const int ndir=rsp.current_num_lights-1;
+        L.num_dir=(uint8_t)ndir;
         for(unsigned k=0;k<3;k++) {
             L.coeffs[k]=rsp.current_lights_coeffs[0][k];
             L.dir[k]=L.coeffs[k]*(1.0f/127.0f);
             L.col_u8[k]=rsp.current_lights[0].col[k];
-            L.amb_u8[k]=rsp.current_lights[1].col[k];
             L.col[k]=L.col_u8[k]*(1.0f/255.0f);
+            if(ndir>1) {
+                L.coeffs1[k]=rsp.current_lights_coeffs[1][k];
+                L.dir1[k]=L.coeffs1[k]*(1.0f/127.0f);
+                L.col1_u8[k]=rsp.current_lights[1].col[k];
+                L.col1[k]=L.col1_u8[k]*(1.0f/255.0f);
+            }
+            L.amb_u8[k]=rsp.current_lights[ndir].col[k];
             L.amb[k]=L.amb_u8[k]*(1.0f/255.0f);
         }
         if(native_gpu_light_tag && !memcmp(&L,&native_gpu_lights[native_gpu_light_tag],sizeof L))
@@ -267,6 +285,8 @@ static void native_gpu_resolve(unsigned index) {
             world.lit=1;
             memcpy(world.light_dir,L.dir,sizeof world.light_dir);
             memcpy(world.light_col,L.col,sizeof world.light_col);
+            memcpy(world.light1_dir,L.dir1,sizeof world.light1_dir);
+            memcpy(world.light1_col,L.col1,sizeof world.light1_col);
             memcpy(world.ambient_col,L.amb,sizeof world.ambient_col);
         } else {
             for(uint32_t bits=gpu_slots;bits;bits&=bits-1)

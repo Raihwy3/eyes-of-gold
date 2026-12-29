@@ -9,8 +9,8 @@ template<class Context> struct NativeSceneryCache {
     struct Material {Context value;uint32_t hash,token;};
     struct VertexKey {uint32_t context,u,v,colour;};
     struct Vertex {VertexKey key;unsigned count,built_frame;uint64_t identity;float attributes[36];};
-    Material materials[128]{};
-    Vertex vertices[1024]{};
+    Material materials[256]{};
+    Vertex vertices[4096]{};
     uint32_t next_token=0,current_hash=0;
     const Context *current_context=nullptr;
     uint64_t next_identity=0;
@@ -22,7 +22,7 @@ template<class Context> struct NativeSceneryCache {
         return h;
     }
     uint32_t context(const Context &value) {
-        uint32_t h=hash(&value,sizeof value);auto &entry=materials[h%128];
+        uint32_t h=hash(&value,sizeof value);auto &entry=materials[h&255u];
         current_hash=h;current_context=&entry.value;
         if(entry.token && entry.hash==h && !memcmp(&entry.value,&value,sizeof value))return entry.token;
         if(++next_token==0) {memset(materials,0,sizeof materials);memset(vertices,0,sizeof vertices);next_token=1;}
@@ -36,7 +36,7 @@ template<class Context> struct NativeSceneryCache {
         h^=k.u+0x9e3779b9u+(h<<6)+(h>>2);
         h^=k.v+0x9e3779b9u+(h<<6)+(h>>2);
         h^=k.colour+0x9e3779b9u+(h<<6)+(h>>2);
-        h^=h>>16;return vertices[h%1024];
+        h^=h>>16;return vertices[h&4095u];
     }
     bool read(const VertexKey &k,float *out,unsigned &count,uint64_t *identity=nullptr) {
         auto &entry=slot(k);
@@ -50,7 +50,7 @@ template<class Context> struct NativeSceneryCache {
     }
     uint64_t write(const VertexKey &k,const float *data,unsigned count) {
         if(!count || count>36)return 0;
-        auto &entry=slot(k);entry.identity=next_identity<(UINT64_MAX>>10)?(++next_identity<<10)|unsigned(&entry-vertices):0;entry.key=k;entry.count=count;entry.built_frame=frame;memcpy(entry.attributes,data,count*sizeof(float));return entry.identity;
+        auto &entry=slot(k);entry.identity=next_identity<(UINT64_MAX>>12)?(++next_identity<<12)|unsigned(&entry-vertices):0;entry.key=k;entry.count=count;entry.built_frame=frame;memcpy(entry.attributes,data,count*sizeof(float));return entry.identity;
     }
 };
 #endif

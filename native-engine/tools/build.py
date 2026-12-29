@@ -961,11 +961,67 @@ static f32 native_frontend_aspect(f32 authored) {
         dest=BUILD/'overlay/synthesizer.c';dest.write_text(text);return dest
     if str(rel)=='port/src/mixer.c':
         text=source.read_text()
-        text='#include "native_audio_pcm.h"\n'+text
+        text='#include "native_audio_pcm.h"\n#include "native_arm11_envmix.h"\n#include "native_arm11_mixer.h"\n'+text
         text=text.replace('static s16 sAdpcmTable[8][2][8];','static s16 sAdpcmTable[8][2][8];\nstatic int native_pcm_book=-1;')
         needle='    memcpy(sAdpcmTable, src, n);'
         assert text.count(needle)==1
         text=text.replace(needle,needle+'\n    native_pcm_book=native_audio_pcm_book(src,n);')
+        env_start=text.index('    for (i = 0; i < nsamples; i++) {')
+        env_end=text.index('    for (j = 0; j < 2; j++) {\n        saved->t[j]',env_start)
+        text=text[:env_start]+'''    {
+        struct native_envmix_args args;
+        args.in = in;
+        args.dry[0] = dry[0]; args.dry[1] = dry[1];
+        args.wet[0] = wet[0]; args.wet[1] = wet[1];
+        args.count = nsamples;
+        for (i = 0; i < 2; i++) {
+            args.t[i] = t[i];
+            args.rate[i] = rate[i];
+            args.tgt[i] = tgt[i];
+        }
+        args.voldry = voldry;
+        args.volwet = volwet;
+        native_envmix_loop(&args);
+        for (i = 0; i < 2; i++) {
+            t[i] = args.t[i];
+            rate[i] = args.rate[i];
+        }
+    }
+
+'''+text[env_end:]
+        mix_loop='''    for (i = 0; i < n; i++) {
+        s32 sample = ((s32)*outp * 0x7fff + (s32)*inp++ * (s16)gain + 0x4000) >> 15;
+        *outp++ = mixerClamp16(sample);
+    }'''
+        assert text.count(mix_loop)==1
+        text=text.replace(mix_loop,'    native_mix_loop(inp,outp,n,(s16)gain);')
+        interleave_loop='''    for (i = 0; i < n; i++) {
+        *d++ = *lp++;
+        *d++ = *rp++;
+    }'''
+        assert text.count(interleave_loop)==1
+        text=text.replace(interleave_loop,'    native_interleave_loop(lp,rp,d,n);')
+        resample_loop='''    do {
+        for (i = 0; i < 8; i++) {
+            const s16 *tbl = sResampleTable[(pitchAccumulator * 64) >> 16];
+            s32 sample = ((in[0] * tbl[0] + 0x4000) >> 15) +
+                         ((in[1] * tbl[1] + 0x4000) >> 15) +
+                         ((in[2] * tbl[2] + 0x4000) >> 15) +
+                         ((in[3] * tbl[3] + 0x4000) >> 15);
+            *out++ = mixerClamp16(sample);
+
+            pitchAccumulator += (u32)pitch << 1;
+            in += pitchAccumulator >> 16;
+            pitchAccumulator %= 0x10000;
+        }
+        nbytes -= 8 * (s32)sizeof(s16);
+    } while (nbytes > 0);'''
+        assert text.count(resample_loop)==1
+        text=text.replace(resample_loop,'''    {
+        u32 nsamples = (nbytes > 0) ? (u32)(nbytes >> 1) : 8u;
+        in = (s16 *)native_resample_loop(in, out, nsamples, (u32)pitch, &pitchAccumulator, sResampleTable);
+        out += nsamples;
+    }''')
         needle='    while (nbytes > 0) {'
         assert text.count(needle)==1
         text=text.replace(needle,needle+'\n        if(native_audio_pcm_frame(native_pcm_book,in,out[-2],out[-1],out)) {\n            in+=9;out+=16;nbytes-=32;continue;\n        }')
@@ -1567,7 +1623,7 @@ def compile_one(rel):
     cpp=rel.suffix=='.cpp';compiler=CC.with_name('arm-none-eabi-g++') if cpp else CC
     flags=[s for s in FLAGS if not cpp or s not in ('-std=gnu11','-fplan9-extensions','-fpermissive')]
     if cpp:flags+=['-std=gnu++20','-fno-rtti','-fno-exceptions']
-    if str(rel) in ('port/fast3d/gfx_pc.cpp','port/fast3d/gfx_cc.cpp','port/src/mixer.c','src/game/matrixmath.c'):flags=['-O3' if s=='-O2' else s for s in flags]
+    if str(rel) in ('port/fast3d/gfx_pc.cpp','port/fast3d/gfx_cc.cpp','port/src/mixer.c','src/game/matrixmath.c'):flags=['-O3' if s=='-O2' else s for s in flags]+['-fomit-frame-pointer']
     defs=[s for s in DEFS if not cpp or not any(s.startswith(n+'=') for n in GAME_LIBC)]
     system=['-I'+str(BUILD/'include/libultra-system')] if str(rel)=='port/src/libultra.c' else []
     if cpp:system+=['-I'+str(UP/'port/fast3d')]

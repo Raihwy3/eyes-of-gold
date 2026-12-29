@@ -226,7 +226,7 @@ void native_setting_set_gyro(int v){update(&gyro_mode,v,0,2);}
 void native_setting_set_gyro_sensitivity(int v){if(v%25==0)update(&gyro_sensitivity,v,25,400);}
 void native_setting_set_sensitivity(int v){if(v%25==0)update(&sensitivity,v,25,1000);}
 void native_setting_set_fps(int v){if(v==30 || v==60)update(&fps_limit,v,30,60);}
-void native_setting_set_aa(int v){update(&aa,v,0,NATIVE_AA_COUNT-1);}
+void native_setting_set_aa(int v){if(v>=0 && v<NATIVE_AA_COUNT){__atomic_store_n(&edge_aa,0,__ATOMIC_RELAXED);update(&aa,v,0,NATIVE_AA_COUNT-1);}}
 void native_setting_set_fast_color(int v){(void)v;}
 void native_setting_set_gpu_rooms(int v){update(&gpu_rooms,v,0,1);}
 void native_setting_set_wide_mode(int v){update(&wide_mode,v,0,1);}

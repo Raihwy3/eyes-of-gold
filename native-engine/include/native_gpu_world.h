@@ -10,6 +10,8 @@ struct NativeGpuWorld {
   unsigned lit;
   float light_dir[3];
   float light_col[3];
+  float light1_dir[3];
+  float light1_col[3];
   float ambient_col[3];
 };
 #endif

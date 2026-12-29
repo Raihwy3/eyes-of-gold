@@ -48,7 +48,7 @@ static bool sharp_create_targets(int scale,bool fast_color=false,bool wide=false
     C3D_TexSetWrap(&sharp_tex[eye],GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
     sharp_linear[eye]=sharp_tex[eye];
     C3D_TexSetFilter(&sharp_linear[eye],GPU_LINEAR,GPU_LINEAR);
-    C3D_RenderTarget *scene=C3D_RenderTargetCreateFromTex(&sharp_tex[eye],GPU_TEXFACE_2D,0,GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTarget *scene=C3D_RenderTargetCreateFromTex(&sharp_tex[eye],GPU_TEXFACE_2D,0,wide?GPU_RB_DEPTH16:GPU_RB_DEPTH24_STENCIL8);
     if(eye==0)target=scene;else right_target=scene;
     if(!scene)return false;
   }

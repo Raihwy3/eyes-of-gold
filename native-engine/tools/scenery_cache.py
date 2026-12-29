@@ -17,7 +17,7 @@ struct NativeSceneryContext {
     uint8_t mapping[2][7],lod;
 };
 static NativeSceneryCache<NativeSceneryContext> native_scenery_cache;
-static_assert(sizeof(native_scenery_cache)<=256*1024,"Scenery cache memory budget");
+static_assert(sizeof(native_scenery_cache)<=1024*1024,"Scenery cache memory budget");
 static bool native_scenery_active;
 static unsigned native_scenery_kind;
 static uint32_t native_scenery_context;

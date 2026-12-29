@@ -148,9 +148,32 @@ void audioSetNextBuffer(const int16_t *buffer,uint32_t bytes) {
     unsigned waits=0;
     while(audio_slot_busy(cursor)){
         audio_stop_boundary();
-        if(++waits>=2000)
-            sysFatalError("Audio output stalled (%s). Try the NDSP mixer and restart.",
-                opendsp_mode?"OpenDSP":"NDSP");
+        if(++waits==250 && direct_bank){
+            /* Recover a stuck direct voice channel instead of freezing gameplay. */
+            LightLock_Lock(&audio_lock);
+            __atomic_store_n(&pending[cursor],0,__ATOMIC_RELEASE);
+            for(unsigned ch=1;ch<CHANNELS;ch++){
+                unsigned status=*(volatile uint8_t *)&waves[ch][cursor].status;
+                if(status==NDSP_WBUF_QUEUED || status==NDSP_WBUF_PLAYING){
+                    ndspChnWaveBufClear(ch);
+                    waves[ch][cursor].status=NDSP_WBUF_FREE;
+                    direct_recovered++;
+                }
+            }
+            LightLock_Unlock(&audio_lock);
+            if(!audio_slot_busy(cursor))break;
+        }
+        if(waits>=500){
+            /* Main channel stalled too: clear slot 0 and drop this block rather than hanging. */
+            LightLock_Lock(&audio_lock);
+            ndspChnWaveBufClear(0);
+            waves[0][cursor].status=NDSP_WBUF_FREE;
+            direct_recovered++;
+            LightLock_Unlock(&audio_lock);
+            sysLogPrintf(1,"Audio output recovered from %s stall (slot=%u recovered=%u)",
+                opendsp_mode?"OpenDSP":"NDSP",cursor,direct_recovered);
+            break;
+        }
         svcSleepThread(1000000);
     }
     LightLock_Lock(&audio_lock);
